@@ -177,7 +177,10 @@ public sealed class OpenAiClient : IDisposable
         string apiKey,
         string model,
         IReadOnlyList<AiChatMessage> messages,
-        IReadOnlyList<object>? tools)
+        IReadOnlyList<object>? tools,
+        CancellationToken ct = default,
+        bool thinkingEnabled = false,
+        double? temperature = null)
     {
         var url = NormalizeChatUrl(baseUrl, autoComplete: true);
         if (url.Length == 0)
@@ -195,13 +198,27 @@ public sealed class OpenAiClient : IDisposable
             throw new InvalidOperationException("未填写模型名。");
         }
 
-        return await SendChatAsync(url, apiKey, model, messages, tools);
+        return await SendChatAsync(url, apiKey, model, messages, tools, ct, thinkingEnabled, temperature);
     }
 
+    /// <summary>
+    /// 发一次 chat 请求，对 408 / 429 / 5xx 与瞬时网络错误做最多 3 次尝试（指数退避）。
+    /// 用户主动取消（<paramref name="ct"/>）时立刻抛出，不重试。
+    ///
+    /// 思考模式默认关闭：关闭时不向模型发送任何思考参数，交给模型自身默认行为；
+    /// 开启时同时传 reasoning_effort / enable_thinking / thinking 三种主流约定字段，
+    /// 兼容 OpenAI o 系列、DeepSeek、通义千问、Kimi、GLM 等 OpenAI 兼容服务
+    /// （个别严格校验未知字段的服务可能拒绝，关掉开关即可恢复）。
+    /// </summary>
     private async Task<AiChatResponse> SendChatAsync(
         string url, string apiKey, string model,
-        IReadOnlyList<AiChatMessage> messages, IReadOnlyList<object>? tools)
+        IReadOnlyList<AiChatMessage> messages, IReadOnlyList<object>? tools,
+        CancellationToken ct = default,
+        bool thinkingEnabled = false,
+        double? temperature = null)
     {
+        const int maxAttempts = 3;
+
         var payload = new Dictionary<string, object?>
         {
             ["model"] = model,
@@ -214,21 +231,57 @@ public sealed class OpenAiClient : IDisposable
             payload["tool_choice"] = "auto";
         }
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, url)
+        if (temperature is { } temp)
         {
-            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
-        };
-        AddAuth(request, apiKey);
-
-        using var response = await _http.SendAsync(request);
-        var body = await response.Content.ReadAsStringAsync();
-
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException($"chat 请求失败（{(int)response.StatusCode}）：{Truncate(body, 500)}");
+            payload["temperature"] = Math.Round(Math.Clamp(temp, 0d, 2d), 2);
         }
 
-        return ParseChatResponse(body);
+        if (thinkingEnabled)
+        {
+            payload["reasoning_effort"] = "medium";
+            payload["enable_thinking"] = true;
+            payload["thinking"] = new { type = "enabled" };
+        }
+
+        var json = JsonSerializer.Serialize(payload);
+
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                };
+                AddAuth(request, apiKey);
+
+                using var response = await _http.SendAsync(request, ct);
+                var body = await response.Content.ReadAsStringAsync(ct);
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    var transient = (int)response.StatusCode is 408 or 429 || (int)response.StatusCode >= 500;
+                    if (transient && attempt < maxAttempts)
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(700 * attempt), ct);
+                        continue;
+                    }
+
+                    throw new InvalidOperationException($"chat 请求失败（{(int)response.StatusCode}）：{Truncate(body, 500)}");
+                }
+
+                return ParseChatResponse(body);
+            }
+            catch (HttpRequestException) when (attempt < maxAttempts)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(700 * attempt), ct);
+            }
+            catch (TaskCanceledException) when (!ct.IsCancellationRequested && attempt < maxAttempts)
+            {
+                // 没被用户取消却抛 TaskCanceled：是 HttpClient 超时，退避后重试
+                await Task.Delay(TimeSpan.FromMilliseconds(700 * attempt), ct);
+            }
+        }
     }
 
     private static object SerializeMessage(AiChatMessage m)
@@ -251,6 +304,15 @@ public sealed class OpenAiClient : IDisposable
         using var doc = JsonDocument.Parse(body);
         if (!doc.RootElement.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array)
         {
+            // 部分代理在 HTTP 200 里返回 {"error": {...}}：翻译成可读错误，而不是静默回一句"（无回复）"
+            if (doc.RootElement.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.Object)
+            {
+                var errMessage = errEl.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String
+                    ? m.GetString()
+                    : errEl.ToString();
+                throw new InvalidOperationException($"AI 返回错误：{Truncate(errMessage ?? "未知错误", 300)}");
+            }
+
             return AiChatResponse.Text(string.Empty);
         }
 

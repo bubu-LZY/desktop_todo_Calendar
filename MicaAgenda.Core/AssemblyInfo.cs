@@ -1,8 +1,7 @@
 using System.Runtime.CompilerServices;
 
-// 跨平台单测会直接断言内部类型：同步比对/仲裁的 ReviewSyncPlan、ReviewSyncEntry
-// 等都是 internal。它们原先位于 MicaAgenda.App（测试通过 App 的
-// InternalsVisibleTo 看得到），搬进 Core 后需要在这里声明。
+// 跨平台单测会直接断言内部类型（如 MCP 工具逻辑、日期换算、统计汇总等 internal 成员），
+// 它们位于 MicaAgenda.Core，测试工程通过这里声明可见性。
 [assembly: InternalsVisibleTo("MicaAgenda.Tests")]
 
 // Windows 测试工程同理：AutoStartService / HighPriorityStartupService 搬进 Core 后，

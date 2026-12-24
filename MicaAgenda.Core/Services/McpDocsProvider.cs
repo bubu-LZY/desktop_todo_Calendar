@@ -12,18 +12,18 @@ public static class McpDocsProvider
     /// <summary>生成 MCP 配置 JSON（Claude Desktop / Cursor 的 mcpServers 片段），含 token 鉴权。</summary>
     public static string BuildMcpConfigJson(string endpoint, string token)
     {
+        var headers = string.IsNullOrWhiteSpace(token)
+            ? null
+            : new { Authorization = $"Bearer {token.Trim()}" };
         var config = new
         {
             mcpServers = new
             {
                 desktop_todo_Calendar = new
                 {
-                    type = "streamable-http",
+                    type = "http",
                     url = endpoint,
-                    headers = new
-                    {
-                        Authorization = $"Bearer {token}"
-                    }
+                    headers
                 }
             }
         };
@@ -80,9 +80,10 @@ desktop_todo_Calendar 是一个 Windows 桌面日历/任务管理程序，内置
 
 ## 2. 连接信息
 
-- 端点地址：`__ENDPOINT__`
+- 端点地址：`__ENDPOINT__`（监听 `0.0.0.0`，支持本机、局域网、EasyTier / Tailscale / ZeroTier 等组网地址）
 - 传输方式：Streamable HTTP（HTTP + JSON-RPC 2.0）
 - 方法：客户端调用统一使用 `POST`
+- 设置面板可勾选多个本机地址（组网优先），「复制 MCP 配置 JSON」会为每个地址生成一个条目，客户端可按当前所在网络选用。
 
 ### 推荐 MCP 配置
 
@@ -90,7 +91,7 @@ desktop_todo_Calendar 是一个 Windows 桌面日历/任务管理程序，内置
 {
   "mcpServers": {
     "desktop_todo_Calendar": {
-      "type": "streamable-http",
+      "type": "http",
       "url": "__ENDPOINT__",
       "headers": {
         "Authorization": "Bearer __TOKEN__"
@@ -114,7 +115,8 @@ Authorization: Bearer __TOKEN__
 X-Auth-Token: __TOKEN__
 ```
 
-令牌错误或缺失返回 HTTP `401`。来自非本机网页的跨源请求可能返回 HTTP `403`。
+令牌错误或缺失返回 HTTP `401`。无 Token 的非本机跨源网页请求返回 HTTP `403`；带有效 Token 时允许组网内网页客户端调用。
+MCP 使用独立口令（设置面板「MCP 访问 Token」），留空时沿用 HTTP API Token，无需管理员 `netsh http add urlacl`。
 
 ## 3. MCP 生命周期与协议方法
 

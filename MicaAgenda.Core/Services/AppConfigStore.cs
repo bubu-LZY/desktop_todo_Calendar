@@ -82,7 +82,7 @@ public sealed class AppConfigStore
         // 原子写入：先写到临时文件再 rename。直接 File.Create 覆盖 + 中途崩溃
         // 会留下截断的 JSON，下次启动 LoadAsync 只能返回默认配置，token / webhook
         // 全部静默丢失，用户毫无感知。CalendarDataStore 用的是同款写法。
-        await _saveGate.WaitAsync();
+        await _saveGate.WaitAsync().ConfigureAwait(false);
         var temporaryPath = $"{_path}.{Guid.NewGuid():N}.tmp";
 
         try
@@ -93,15 +93,16 @@ public sealed class AppConfigStore
                 Directory.CreateDirectory(directory);
             }
 
-            await using (var stream = new FileStream(
+            var stream = new FileStream(
                 temporaryPath,
                 FileMode.CreateNew,
                 FileAccess.Write,
                 FileShare.None,
                 bufferSize: 4096,
-                FileOptions.WriteThrough | FileOptions.Asynchronous))
+                FileOptions.WriteThrough | FileOptions.Asynchronous);
+            await using (stream.ConfigureAwait(false))
             {
-                await JsonSerializer.SerializeAsync(stream, config, JsonOptions);
+                await JsonSerializer.SerializeAsync(stream, config, JsonOptions).ConfigureAwait(false);
             }
 
             File.Move(temporaryPath, _path, overwrite: true);

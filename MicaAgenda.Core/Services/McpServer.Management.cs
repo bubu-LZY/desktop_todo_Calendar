@@ -156,7 +156,7 @@ public sealed partial class McpServer
         return new { report = preview() };
     }
 
-    /// <summary>立即执行一次备份（导出今年任务 JSON，并按配置推送飞书 / 企微）。</summary>
+    /// <summary>立即执行一次备份（导出今年任务 JSON 保存本地，配置了 WebDAV 时同时上传远端）。</summary>
     private object RunBackup()
     {
         var run = RequireHostActions().RunBackupAsync

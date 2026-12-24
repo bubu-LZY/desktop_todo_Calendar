@@ -557,11 +557,11 @@ public sealed class TaskScheduleTests
     {
         foreach (var (legacy, expected) in new[]
                  {
-                     ("Glass", CalendarBackgroundMode.FrostedWhite),
-                     ("Transparent", CalendarBackgroundMode.FrostedWhite),
-                     ("Solid", CalendarBackgroundMode.FrostedWhite),
-                     ("ClearBorder", CalendarBackgroundMode.None),
-                     ("Graphite", CalendarBackgroundMode.Graphite)
+                     ("Glass", CalendarBackgroundMode.Paper),
+                     ("Transparent", CalendarBackgroundMode.Paper),
+                     ("Solid", CalendarBackgroundMode.Paper),
+                     ("ClearBorder", CalendarBackgroundMode.Paper),
+                     ("Graphite", CalendarBackgroundMode.Slate)
                  })
         {
             var path = Path.Combine(Path.GetTempPath(), $"mica-agenda-theme-{legacy}-{Guid.NewGuid():N}.json");

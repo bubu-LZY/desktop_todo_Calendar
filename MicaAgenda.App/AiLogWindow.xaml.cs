@@ -3,7 +3,7 @@ using MicaAgenda.App.Services;
 
 namespace MicaAgenda.App;
 
-/// <summary>AI 对话日志查看窗：只读展示最近 7 天的对话记录（更早的已按周自动清理）。</summary>
+/// <summary>AI 对话日志查看窗：只读展示当前最新一段对话的记录（新开对话后自动清空）。</summary>
 public partial class AiLogWindow : Window
 {
     public AiLogWindow()
@@ -11,7 +11,7 @@ public partial class AiLogWindow : Window
         InitializeComponent();
         var text = AiChatLogService.ReadAll();
         LogBox.Text = string.IsNullOrWhiteSpace(text)
-            ? "最近 7 天还没有 AI 对话记录。"
+            ? "当前对话还没有记录（新开对话时旧日志会自动清空）。"
             : text;
         LogBox.CaretIndex = LogBox.Text?.Length ?? 0;
     }

@@ -1,10 +1,12 @@
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading.Channels;
 using MicaAgenda.App.Helpers;
 using MicaAgenda.App.Models;
 
@@ -69,7 +71,8 @@ internal sealed class WriteResult(object task, Guid taskId, string? reminderSour
 /// <summary>
 /// 内置 MCP Server（Model Context Protocol），采用 Streamable HTTP transport。
 /// 外部 AI 客户端（Claude Desktop / Cursor 等）可通过
-/// http://localhost:&lt;port&gt;/mcp 连接，调用任务增删改查等工具。
+/// http://&lt;组网或局域网 IP&gt;:&lt;port&gt;/mcp 连接，调用任务增删改查等工具；
+/// 监听 0.0.0.0，无需管理员 netsh urlacl，支持局域网与组网访问。
 /// </summary>
 public sealed partial class McpServer : IDisposable
 {
@@ -85,34 +88,25 @@ public sealed partial class McpServer : IDisposable
     private readonly CalendarData _data;
     private readonly object _syncRoot;
     private readonly Action _onDataChanged;
-    private readonly HttpListener _listener = new();
+    private readonly McpHttpListener _listener = new();
     private readonly string _token;
-    // 复习任务被删除时通知宿主（同步删掉对端复习周期），可选：老调用方不需要双向删除
-    private readonly Action<CalendarTask>? _onReviewTaskDeleted;
-    // 复习任务完成态变化时通知宿主（立刻回推对端），与上面那条对称
-    private readonly Action<CalendarTask>? _onReviewTaskStatusChanged;
     private CancellationTokenSource? _cts;
     private Task? _runTask;
     private readonly Func<AppConfig>? _configProvider;
     private readonly McpHostActions? _hostActions;
     private AiAgentService? _aiAgent;
+    // MCP ai_chat 的多轮会话：sessionId -> 最近若干轮对话（纯内存，重启即清空）
+    private readonly Dictionary<string, List<AiChatMessage>> _aiSessions = new(StringComparer.Ordinal);
+    private readonly object _aiSessionLock = new();
 
-    /// <param name="onReviewTaskStatusChanged">
-    /// 完成态被改动的复习任务回调：宿主据此立刻推给 my-mindmap agent，
-    /// 与 <paramref name="onReviewTaskDeleted"/> 对称。
-    /// </param>
     public McpServer(
         CalendarData data,
         object syncRoot,
         Action onDataChanged,
         string token,
-        Action<CalendarTask>? onReviewTaskDeleted = null,
-        Action<CalendarTask>? onReviewTaskStatusChanged = null,
         Func<AppConfig>? configProvider = null,
         McpHostActions? hostActions = null)
     {
-        _onReviewTaskDeleted = onReviewTaskDeleted;
-        _onReviewTaskStatusChanged = onReviewTaskStatusChanged;
         _data = data;
         _syncRoot = syncRoot;
         _onDataChanged = onDataChanged;
@@ -123,35 +117,21 @@ public sealed partial class McpServer : IDisposable
 
     public int Port { get; private set; } = 17802;
 
-    public IReadOnlyList<string> ActivePrefixes => _listener.Prefixes.Cast<string>().ToArray();
+    public IReadOnlyList<string> ActivePrefixes => _listener.Prefixes;
 
-    /// <summary>启动服务，返回是否成功。</summary>
+    /// <summary>启动服务，绑定 0.0.0.0（局域网 / 组网可达），返回是否成功。</summary>
     public bool Start(int port)
     {
         Port = port;
-        var candidates = new[] { $"http://localhost:{port}/", $"http://127.0.0.1:{port}/" };
-        foreach (var prefix in candidates)
+        try
         {
-            try
-            {
-                _listener.Prefixes.Add(prefix);
-            }
-            catch
-            {
-                // 忽略无法注册的前缀
-            }
+            _listener.Start(port);
         }
-
-        if (_listener.Prefixes.Count == 0)
+        catch (SocketException)
         {
             return false;
         }
-
-        try
-        {
-            _listener.Start();
-        }
-        catch (HttpListenerException)
+        catch (IOException)
         {
             return false;
         }
@@ -193,18 +173,17 @@ public sealed partial class McpServer : IDisposable
     {
         while (!token.IsCancellationRequested)
         {
-            HttpListenerContext context;
+            McpHttpContext context;
             try
             {
-                context = await _listener.GetContextAsync().WaitAsync(token);
+                context = await _listener.GetContextAsync(token).WaitAsync(token);
             }
             catch (OperationCanceledException)
             {
                 break;
             }
-            catch (HttpListenerException)
+            catch (ChannelClosedException)
             {
-                // 监听已停止
                 break;
             }
             catch (ObjectDisposedException)
@@ -222,7 +201,7 @@ public sealed partial class McpServer : IDisposable
         }
     }
 
-    private async Task HandleAsync(HttpListenerContext context)
+    private async Task HandleAsync(McpHttpContext context)
     {
         try
         {
@@ -262,18 +241,18 @@ public sealed partial class McpServer : IDisposable
         }
     }
 
-    private async Task HandleMcpAsync(HttpListenerContext context)
+    private async Task HandleMcpAsync(McpHttpContext context)
     {
         var request = context.Request;
         var response = context.Response;
 
-        // CORS 严格收敛到本机 origin：MCP 设计上只服务本地客户端，
-        // 设成 "*" 反而让任意网页都能跨源调用，无端扩大攻击面。
-        // 没有 Origin 头的（如 curl / 本机进程直连）直接放行。
+        // 跨源策略：本机网页免口令也允许；组网 / 局域网网页必须带有效 Token，
+        // 避免任意网页在用户不知情时调用本机 MCP 工具。curl / 桌面客户端无 Origin 头，直接放行。
         var origin = request.Headers["Origin"];
         if (!string.IsNullOrEmpty(origin)
             && !IsLocalOrigin(origin)
-            && !string.Equals(origin, "null", StringComparison.OrdinalIgnoreCase))
+            && !string.Equals(origin, "null", StringComparison.OrdinalIgnoreCase)
+            && (string.IsNullOrEmpty(_token) || !CheckAuth(request)))
         {
             response.StatusCode = 403;
             return;
@@ -295,7 +274,8 @@ public sealed partial class McpServer : IDisposable
 
         // Token 鉴权：empty token 时**直接拒绝**，不再保留"无 token 裸奔"的旁路。
         // 否则只要 MCP 单独开启、API 关闭（这次会跳过 Token 生成），
-        // 整个端点就完全无鉴权，攻击者只要能访问 127.0.0.1:17802 就能改任务。
+        // 整个端点就完全无鉴权，而 MCP 现在监听 0.0.0.0（局域网 / 组网可达），
+        // 任何能连到端口的人都能改任务。
         if (string.IsNullOrEmpty(_token) || !CheckAuth(request))
         {
             response.StatusCode = 401;
@@ -394,7 +374,7 @@ public sealed partial class McpServer : IDisposable
         }
     }
 
-    private async Task HandleToolCallAsync(HttpListenerResponse response, string id, JsonElement root)
+    private async Task HandleToolCallAsync(McpHttpResponse response, string id, JsonElement root)
     {
         var hasParams = root.TryGetProperty("params", out var paramsEl)
                         && paramsEl.ValueKind == JsonValueKind.Object;
@@ -471,10 +451,29 @@ public sealed partial class McpServer : IDisposable
             "clear_completed_tasks" => ClearCompletedTasks(),
             "list_ai_models" => ListAiModelsAsync().GetAwaiter().GetResult(),
             "test_ai_connection" => TestAiConnectionAsync().GetAwaiter().GetResult(),
-            "ai_chat" => ChatWithAiAsync(GetArgString(args, "message")).GetAwaiter().GetResult(),
+            "ai_chat" => ChatWithAiAsync(
+                GetArgString(args, "message"),
+                GetArgString(args, "sessionId"),
+                GetArgBool(args, "resetSession") ?? false).GetAwaiter().GetResult(),
             "complete_task" => SetCompletion(GetArgGuid(args, "id"), true),
             "uncomplete_task" => SetCompletion(GetArgGuid(args, "id"), false),
             "batch_tasks" => BatchTasks(args),
+            "get_task_stats" => GetTaskStats(args),
+            "daily_briefing" => DailyBriefing(args),
+            "move_overdue_tasks" => MoveOverdueTasks(args),
+            "get_notification_settings" => GetNotificationSettings(),
+            "update_notification_settings" => UpdateNotificationSettings(args),
+            "send_push_message" => SendPushMessage(args),
+            "get_app_status" => GetAppStatus(),
+            "get_backup_settings" => GetBackupSettings(),
+            "update_backup_settings" => UpdateBackupSettings(args),
+            "list_webdav_backups" => ListWebDavBackups(),
+            "import_webdav_backup" => ImportWebDavBackup(args),
+            "get_ai_settings" => GetAiSettings(),
+            "update_ai_settings" => UpdateAiSettings(args),
+            "update_desktop_settings" => UpdateDesktopSettings(args),
+            "refresh_holidays" => RefreshHolidays(),
+            "delete_all_tasks" => DeleteAllTasks(args),
             _ => throw new ArgumentException($"unknown tool: {name}")
         };
     }
@@ -573,7 +572,7 @@ public sealed partial class McpServer : IDisposable
 
     /// <summary>
     /// 测试入口：MCP 的工具层不依赖 HTTP 监听，直接喂 JSON 字符串就能调，
-    /// 避免单测去绑定端口（HttpListener 在非 Windows / 无 urlacl 环境下不稳定）。
+    /// 避免单测去绑定端口。
     /// </summary>
     internal object InvokeToolForTest(string name, string? argumentsJson = null)
     {
@@ -853,12 +852,6 @@ public sealed partial class McpServer : IDisposable
             _data.Tasks.Remove(removed);
         }
 
-        // 锁外通知宿主：复习任务要同步删掉对端的复习周期，否则会被下一次同步建回来
-        if (removed.IsReviewTask)
-        {
-            _onReviewTaskDeleted?.Invoke(removed);
-        }
-
         _onDataChanged();
         return new { id, deleted = true };
     }
@@ -944,15 +937,6 @@ public sealed partial class McpServer : IDisposable
             }
         }
 
-        // 与 DeleteTask 同口径：删到复习任务时通知对端一起删（周期任务标题带复习前缀时可能触发）。
-        foreach (var task in removed)
-        {
-            if (task.IsReviewTask)
-            {
-                _onReviewTaskDeleted?.Invoke(task);
-            }
-        }
-
         _onDataChanged();
         return new { id, deleted = removed.Count };
     }
@@ -975,8 +959,12 @@ public sealed partial class McpServer : IDisposable
         return new { ok = message.StartsWith("连接成功", StringComparison.Ordinal), message };
     }
 
-    /// <summary>通过 AI 对话执行任务操作：模型经 function calling 调用上面的任务工具（增删改查）。</summary>
-    private async Task<object> ChatWithAiAsync(string? message)
+    /// <summary>
+    /// 通过 AI 对话执行任务操作：模型经 function calling 调用上面的任务工具（增删改查）。
+    /// 传入 <paramref name="sessionId"/> 可保留多轮上下文（同一会话里「那把它改到明天」能接上上一轮）；
+    /// <paramref name="resetSession"/> = true 先清空该会话历史。
+    /// </summary>
+    private async Task<object> ChatWithAiAsync(string? message, string? sessionId = null, bool resetSession = false)
     {
         if (string.IsNullOrWhiteSpace(message))
         {
@@ -985,8 +973,48 @@ public sealed partial class McpServer : IDisposable
 
         _ = RequireAiConfig();
         _aiAgent ??= new AiAgentService(_data, _syncRoot, () => _configProvider!(), _onDataChanged, _hostActions);
-        var reply = await _aiAgent.ChatAsync([new AiChatMessage("user", message)]);
-        return new { reply };
+
+        var key = string.IsNullOrWhiteSpace(sessionId) ? "default" : sessionId.Trim();
+        if (key.Length > 64)
+        {
+            key = key[..64];
+        }
+
+        List<AiChatMessage> history;
+        lock (_aiSessionLock)
+        {
+            if (resetSession)
+            {
+                _aiSessions.Remove(key);
+            }
+
+            if (!_aiSessions.TryGetValue(key, out var live))
+            {
+                live = [];
+                _aiSessions[key] = live;
+            }
+
+            history = live.ToList();
+        }
+
+        history.Add(new AiChatMessage("user", message));
+        var reply = await _aiAgent.ChatAsync(history);
+
+        lock (_aiSessionLock)
+        {
+            if (_aiSessions.TryGetValue(key, out var live))
+            {
+                live.Add(new AiChatMessage("user", message));
+                live.Add(new AiChatMessage("assistant", reply));
+                // 只保留最近 10 轮（20 条），避免上下文无限膨胀
+                if (live.Count > 20)
+                {
+                    live.RemoveRange(0, live.Count - 20);
+                }
+            }
+        }
+
+        return new { reply, sessionId = key };
     }
 
     private AppConfig RequireAiConfig()
@@ -995,13 +1023,11 @@ public sealed partial class McpServer : IDisposable
 
     private object SetCompletion(Guid id, bool completed)
     {
-        CalendarTask? changedReviewTask = null;
         lock (_syncRoot)
         {
             var task = _data.Tasks.FirstOrDefault(t => t.Id == id)
                 ?? throw new KeyNotFoundException($"task not found: {id}");
 
-            var wasCompleted = task.IsCompleted;
             if (completed)
             {
                 task.MarkCompleted(DateTimeOffset.Now);
@@ -1010,20 +1036,10 @@ public sealed partial class McpServer : IDisposable
             {
                 task.MarkIncomplete();
             }
-
-            if (task.IsCompleted != wasCompleted && task.IsReviewTask)
-            {
-                changedReviewTask = task;
-            }
         }
 
         _onDataChanged();
 
-        // 锁外通知宿主回推对端（回调内部会走网络）
-        if (changedReviewTask is not null)
-        {
-            _onReviewTaskStatusChanged?.Invoke(changedReviewTask);
-        }
         lock (_syncRoot)
         {
             return WithWriteVerification(ToDto(_data.Tasks.First(t => t.Id == id)), id);
@@ -1389,8 +1405,36 @@ public sealed partial class McpServer : IDisposable
                 new { type = "object", properties = new { } }),
             Tool("preview_report", "预览当前周期的任务完成情况报告文本(不发送)。",
                 new { type = "object", properties = new { } }),
-            Tool("run_backup", "立即执行一次备份：导出今年任务为 JSON 保存到本地，并按设置推送到飞书 / 企业微信。",
+            Tool("run_backup", "立即执行一次备份：导出今年任务为 JSON 保存到本地，并在已配置 WebDAV 时自动上传到远端备份目录。",
                 new { type = "object", properties = new { } }),
+            Tool("get_notification_settings", "查看当前的提醒 / 推送 / 报告设置：每日汇总提醒（开关与时间）、逾期预警、飞书 / 企业微信 webhook 是否已配置（脱敏显示，不回显完整凭据）、定时报告（周报 / 月报、发送时间、渠道、自定义 webhook）等。修改前可先调用它确认现状。",
+                new { type = "object", properties = new { } }),
+            Tool("update_notification_settings", "修改提醒 / 推送 / 报告设置（只改传入字段，校验通过后落盘并立即生效）。常用场景：\n- 「每天下午1点用飞书推送通知」→ reminderEnabled=true, reminderTime=\"13:00\", feishuWebhook=\"https://open.feishu.cn/...\"（每日汇总提醒会在该时间把今日任务汇总推到飞书）；\n- 配置企业微信：weComWebhook；清空某个 webhook 传空字符串 \"\"；\n- 定时报告：reportEnabled=true, reportSchedule=\"weekly\"|\"monthly\", reportTime=\"18:00\", reportDayOfWeek=1..7(1=周一), reportDayOfMonth=1..31, reportSendToFeishu/reportSendToWeCom=true；\n- 逾期预警：overdueWarnEnabled, overdueWarnTime。\nwebhook 必须是 http:// 或 https:// 开头的完整地址；时间格式 HH:mm。",
+                new { type = "object", properties = new
+                {
+                    feishuWebhook = new { type = "string", description = "飞书机器人 webhook 地址（http/https）；传空字符串清空" },
+                    weComWebhook = new { type = "string", description = "企业微信群机器人 webhook 地址（http/https）；传空字符串清空" },
+                    reminderEnabled = new { type = "boolean", description = "是否启用每日汇总提醒（每天定时把今日任务汇总推到已配置的 webhook）" },
+                    reminderTime = new { type = "string", description = "每日汇总提醒时间 HH:mm，如 13:00" },
+                    overdueWarnEnabled = new { type = "boolean", description = "是否启用跨日前逾期预警" },
+                    overdueWarnTime = new { type = "string", description = "逾期预警时间 HH:mm，如 21:00" },
+                    reportEnabled = new { type = "boolean", description = "是否启用定时报告（周报 / 月报）" },
+                    reportSchedule = new { type = "string", description = "报告周期", @enum = new[] { "weekly", "monthly" } },
+                    reportTime = new { type = "string", description = "报告发送时间 HH:mm" },
+                    reportDayOfWeek = new { type = "integer", description = "周报在星期几发送：1=周一 … 7=周日" },
+                    reportDayOfMonth = new { type = "integer", description = "月报在几号发送：1..31" },
+                    reportSendToFeishu = new { type = "boolean", description = "报告是否发送到飞书" },
+                    reportSendToWeCom = new { type = "boolean", description = "报告是否发送到企业微信" },
+                    reportCustomWebhook = new { type = "string", description = "报告的自定义 webhook（可选）；传空字符串清空" },
+                    confirm = new { type = "boolean", description = "写入新的 webhook 时必传 true（表示已确认该地址是用户本人提供并同意写入的）；仅清空或改时间等不需要" }
+                } }),
+            Tool("send_push_message", "立即向已配置的飞书 / 企业微信 webhook 推送一条自定义文本消息（立即发送，不是定时任务）。需要定时推送请用 update_notification_settings 配置每日汇总提醒或定时报告。",
+                new { type = "object", properties = new
+                {
+                    message = new { type = "string", description = "消息正文" },
+                    title = new { type = "string", description = "可选标题，会显示在正文第一行" },
+                    channel = new { type = "string", description = "推送渠道：auto(默认，推送到所有已配置渠道)/feishu/wecom/all", @enum = new[] { "auto", "feishu", "wecom", "all" } }
+                }, required = new[] { "message" } }),
             Tool("clear_completed_tasks", "删除所有已完成任务。返回删除条数。",
                 new { type = "object", properties = new { } }),
             Tool("complete_task", "标记任务为已完成。返回体含 ok/verified,verified=true 才表示真的改成功。",
@@ -1437,14 +1481,85 @@ public sealed partial class McpServer : IDisposable
                         }
                     }
                 }, required = new[] { "operations" } }),
+            Tool("get_task_stats", "统计一段日期区间内的任务完成情况：total/completed/open/overdue/important/completionRate（0~1）与 completionPercent，并给出 byDate 按日分布（每天 total/completed/open/overdue）。range 可选 today/week(自然周,默认)/month/year/all，也可用 start/end 指定任意区间。回答「这周完成得怎么样」「最近哪天最忙」时优先用它，不要自己拉全量任务去数。",
+                new { type = "object", properties = new
+                {
+                    range = new { type = "string", description = "统计范围(默认 week: 自然周 周一→周日)", @enum = new[] { "today", "week", "month", "year", "all" } },
+                    start = new { type = "string", description = "区间起始日期 YYYY-MM-DD(含)" },
+                    end = new { type = "string", description = "区间结束日期 YYYY-MM-DD(含)" }
+                } }),
+            Tool("daily_briefing", "生成某一天（默认今天）的简报：当天任务清单、所有逾期未完成的任务（最多 30 条，overdueTotal 是真实总数）、明天的任务预览，以及汇总数字 summary（今天总数/未完成/已完成/今天已逾期/历史逾期总数/明天总数）。回答「今天有什么安排」「我欠了多少事」「明天忙不忙」时直接调用它，一次拿全。",
+                new { type = "object", properties = new
+                {
+                    date = new { type = "string", description = "要查看的日期 YYYY-MM-DD，默认今天" }
+                } }),
+            Tool("move_overdue_tasks", "批量整理逾期任务：把「日期早于 before（不含，默认今天）且未完成」的任务整体改期到 to（默认今天），可按 from 限定只迁移某天之后的。返回 moved 条数与迁移明细。用于「把昨天没做完的挪到今天」「把上周欠的都移到周一」。这是批量改期而非删除，不会丢任务。",
+                new { type = "object", properties = new
+                {
+                    to = new { type = "string", description = "目标日期 YYYY-MM-DD(默认今天)" },
+                    before = new { type = "string", description = "只迁移日期早于这一天的任务(不含当天,默认今天)" },
+                    from = new { type = "string", description = "可选下界：只迁移日期不早于这一天的任务(含当天)" }
+                } }),
+            Tool("get_app_status", "查看应用整体状态（只读）：版本号、HTTP API 开关与端口、MCP 开关 / 端口 / 可连接地址（局域网与组网）、AI 模型与思考/温度、外部 MCP 数量、桌面锁定与开机自启、备份/提醒/报告开关摘要。回答「我的 MCP 地址是什么」「现在用的什么模型」「版本多少」时用它。",
+                new { type = "object", properties = new { } }),
+            Tool("get_backup_settings", "查看自动备份与 WebDAV 设置：是否启用、备份时间、WebDAV 地址 / 用户名 / 密码是否已配置（脱敏）、远端目录、本地备份目录。",
+                new { type = "object", properties = new { } }),
+            Tool("update_backup_settings", "修改自动备份与 WebDAV 设置（只改传入字段，校验后落盘立即生效）。可用字段：backupEnabled、backupTime(HH:mm)、webDavUrl(空字符串清空)、webDavUsername、webDavPassword、webDavDirectory。WebDAV 地址必须是 http:// 或 https:// 开头；配好后 run_backup 会自动上传，也可用 list_webdav_backups / import_webdav_backup 拉取恢复。",
+                new { type = "object", properties = new
+                {
+                    backupEnabled = new { type = "boolean", description = "是否启用每日自动备份" },
+                    backupTime = new { type = "string", description = "每天备份时间 HH:mm，如 23:00" },
+                    webDavUrl = new { type = "string", description = "WebDAV 根地址（http/https）；传空字符串清空" },
+                    webDavUsername = new { type = "string", description = "WebDAV 用户名（可空）" },
+                    webDavPassword = new { type = "string", description = "WebDAV 密码 / 应用密码（可空）" },
+                    webDavDirectory = new { type = "string", description = "远端备份目录（留空 = 根目录）" },
+                    confirm = new { type = "boolean", description = "写入新的 webDavUrl 时必传 true（表示地址是用户本人提供并同意写入的）；仅清空地址或改时间等不需要" }
+                } }),
+            Tool("list_webdav_backups", "列出 WebDAV 远端备份目录里的备份文件（最新在前，含 name / 修改时间 / 大小）。需要先配置 WebDAV。",
+                new { type = "object", properties = new { } }),
+            Tool("import_webdav_backup", "从 WebDAV 拉取指定备份并导入日历。name 为 list_webdav_backups 返回的文件名；mode=merge（默认）按任务 Id 合并新增，mode=replace 会先清空现有全部任务再恢复（不可撤销，必须先征得用户明确同意并传 confirm=true）。",
+                new { type = "object", properties = new
+                {
+                    name = new { type = "string", description = "备份文件名，如 micaagenda-backup-2026-20261224-230000.json" },
+                    mode = new { type = "string", description = "导入方式：merge(默认，合并新增) / replace(覆盖恢复，需 confirm=true)", @enum = new[] { "merge", "replace" } },
+                    confirm = new { type = "boolean", description = "mode=replace 时必传 true（表示已向用户确认覆盖）" }
+                }, required = new[] { "name" } }),
+            Tool("get_ai_settings", "查看 AI 助手自身设置：模型、API URL、API Key 是否已配置（脱敏）、思考模式、温度、自动补全链接、已配置的外部 MCP 服务。",
+                new { type = "object", properties = new { } }),
+            Tool("update_ai_settings", "修改 AI 助手自身设置（下一轮对话立即生效）：baseUrl、apiKey、model、temperature(0~2)、thinkingEnabled、autoCompleteUrl。只改传入字段；apiKey 不会回显。",
+                new { type = "object", properties = new
+                {
+                    baseUrl = new { type = "string", description = "OpenAI 兼容 API 地址（http/https）" },
+                    apiKey = new { type = "string", description = "API Key（非空）" },
+                    model = new { type = "string", description = "模型名（非空）" },
+                    temperature = new { type = "number", description = "采样温度 0~2" },
+                    thinkingEnabled = new { type = "boolean", description = "是否开启深度思考模式" },
+                    autoCompleteUrl = new { type = "boolean", description = "是否自动补全 /v1/chat/completions" },
+                    confirm = new { type = "boolean", description = "修改 baseUrl 或 apiKey 时必传 true（表示是用户本人明确要求并提供的）" }
+                } }),
+            Tool("update_desktop_settings", "修改桌面行为设置：lockWindow（锁定 / 解锁窗口位置，禁止拖动缩放）、autoStart（开机自启动，仅 Windows）。只改传入字段。",
+                new { type = "object", properties = new
+                {
+                    lockWindow = new { type = "boolean", description = "true=锁定位置，false=解锁" },
+                    autoStart = new { type = "boolean", description = "true=开启开机自启，false=关闭（仅 Windows）" }
+                } }),
+            Tool("refresh_holidays", "立即联网刷新当年中国节假日数据并应用到日历（设置里「节假日数据 → 立即刷新」的等价能力）。",
+                new { type = "object", properties = new { } }),
+            Tool("delete_all_tasks", "清空全部任务（不可撤销，等价于设置里「一键删除所有任务」）。必须先向用户确认并传 confirm=true，否则直接拒绝。",
+                new { type = "object", properties = new
+                {
+                    confirm = new { type = "boolean", description = "必须为 true（表示已向用户确认清空全部任务）" }
+                } }),
             Tool("list_ai_models", "列出已配置的 OpenAI 兼容 API 上可用的模型（GET /models）。",
                 new { type = "object", properties = new { } }),
             Tool("test_ai_connection", "测试已配置的 OpenAI 兼容 API 连接是否可用。",
                 new { type = "object", properties = new { } }),
-            Tool("ai_chat", "与 AI 对话并用自然语言增删改查任务。模型会通过 function calling 自动调用任务工具（query/add/update/delete/complete/周期任务等），返回最终文本回复。",
+            Tool("ai_chat", "与 AI 对话并用自然语言增删改查任务。模型会通过 function calling 自动调用任务工具（query/add/update/delete/complete/周期任务/统计/简报/逾期迁移等），返回最终文本回复。可传 sessionId 保留多轮上下文（同一会话里继续追问「那把它改到明天」能接上上一轮），resetSession=true 可清空该会话历史。",
                 new { type = "object", properties = new
                 {
-                    message = new { type = "string", description = "要发给 AI 的消息（自然语言）" }
+                    message = new { type = "string", description = "要发给 AI 的消息（自然语言）" },
+                    sessionId = new { type = "string", description = "可选会话 id：相同 sessionId 共享多轮上下文；不传则用默认会话" },
+                    resetSession = new { type = "boolean", description = "可选：true 表示先清空该 sessionId 的对话历史" }
                 }, required = new[] { "message" } })
         };
     }
@@ -1454,7 +1569,7 @@ public sealed partial class McpServer : IDisposable
         return new ToolDefinition(name, description, inputSchema);
     }
 
-    private static async Task WriteJsonRpcResultAsync(HttpListenerResponse response, string id, object result)
+    private static async Task WriteJsonRpcResultAsync(McpHttpResponse response, string id, object result)
     {
         response.StatusCode = 200;
         response.ContentType = "application/json; charset=utf-8";
@@ -1464,7 +1579,7 @@ public sealed partial class McpServer : IDisposable
         await response.OutputStream.WriteAsync(bytes);
     }
 
-    private static async Task WriteJsonRpcErrorAsync(HttpListenerResponse response, string? id, int code, string message)
+    private static async Task WriteJsonRpcErrorAsync(McpHttpResponse response, string? id, int code, string message)
     {
         response.StatusCode = 200;
         response.ContentType = "application/json; charset=utf-8";
@@ -1474,7 +1589,7 @@ public sealed partial class McpServer : IDisposable
         await response.OutputStream.WriteAsync(bytes);
     }
 
-    private bool CheckAuth(HttpListenerRequest request)
+    private bool CheckAuth(McpHttpRequest request)
     {
         // 检查 Authorization: Bearer <token>
         var authHeader = request.Headers["Authorization"];

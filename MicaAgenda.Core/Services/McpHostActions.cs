@@ -15,8 +15,23 @@ public sealed class McpHostActions
     /// <summary>预览当前周期报告文本（不发送）。</summary>
     public Func<string>? PreviewReport { get; init; }
 
-    /// <summary>立即执行一次备份（导出今年任务 JSON，并按配置推送飞书 / 企微）。返回结果说明。</summary>
+    /// <summary>立即执行一次备份（导出今年任务 JSON 保存本地，并在配置了 WebDAV 时上传远端）。返回结果说明。</summary>
     public Func<Task<string>>? RunBackupAsync { get; init; }
+
+    /// <summary>
+    /// 把配置（提醒 / 推送 webhook / 报告周期等）落盘。AI 或 MCP 通过 update_notification_settings
+    /// 改完配置后调用；提醒与报告服务每轮都实时读配置，保存后立即生效。
+    /// </summary>
+    public Func<Task>? SaveConfigAsync { get; init; }
+
+    /// <summary>列出 WebDAV 远端备份（最新在前）。</summary>
+    public Func<Task<List<WebDavBackupEntry>>>? ListWebDavBackupsAsync { get; init; }
+
+    /// <summary>按文件名从 WebDAV 拉取备份并导入；replaceExisting=true 为覆盖恢复。返回导入条数。</summary>
+    public Func<string, bool, Task<int>>? ImportWebDavBackupAsync { get; init; }
+
+    /// <summary>立即联网刷新节假日数据并应用到日历。返回结果说明。</summary>
+    public Func<Task<string>>? RefreshHolidaysAsync { get; init; }
 
     /// <summary>
     /// 把备份结果拼成一句可读回执。放在这里而不是各宿主各写一遍，
@@ -30,14 +45,12 @@ public sealed class McpHostActions
             parts.Add($"已保存到本地：{result.LocalPath}");
         }
 
-        if (result.FeishuSent)
+        if (result.WebDavUploaded)
         {
-            parts.Add("已推送到飞书");
-        }
-
-        if (result.WeComSent)
-        {
-            parts.Add("已推送到企业微信");
+            var remote = string.IsNullOrWhiteSpace(result.WebDavRemotePath)
+                ? "已上传到 WebDAV"
+                : $"已上传到 WebDAV：{result.WebDavRemotePath}";
+            parts.Add(remote);
         }
 
         if (result.Errors.Count > 0)
@@ -46,7 +59,7 @@ public sealed class McpHostActions
         }
 
         return parts.Count == 0
-            ? "备份完成，但既未生成本地文件也没有推送成功（请检查备份设置）。"
+            ? "备份完成，但既未生成本地文件也没有上传成功（请检查备份设置）。"
             : string.Join("；", parts);
     }
 }

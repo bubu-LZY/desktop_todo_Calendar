@@ -12,10 +12,12 @@ public partial class SettingsWindow : Window
     private readonly AppConfig _config;
     private readonly AppConfigStore _configStore;
     private readonly Func<string> _apiBaseProvider;
-    private readonly Func<string> _mcpEndpointProvider;
     private readonly BackupService _backupService;
     private readonly ChinaHolidayService _holidayService;
     private readonly ReportService _reportService;
+    private readonly List<(LocalAddressCandidate Candidate, CheckBox Box)> _mcpAddressChecks = [];
+    private List<WebDavBackupEntry> _webDavBackups = [];
+    private bool _guardMcpAddressChecks;
 
     /// <summary>
     /// 保存后触发：(更新后的配置, 保存前的配置快照)。
@@ -35,7 +37,6 @@ public partial class SettingsWindow : Window
         AppConfigStore configStore,
         Func<string> apiBaseProvider,
         BackupService backupService,
-        Func<string> mcpEndpointProvider,
         ChinaHolidayService holidayService,
         ReportService reportService)
     {
@@ -44,7 +45,6 @@ public partial class SettingsWindow : Window
         _configStore = configStore;
         _apiBaseProvider = apiBaseProvider;
         _backupService = backupService;
-        _mcpEndpointProvider = mcpEndpointProvider;
         _holidayService = holidayService;
         _reportService = reportService;
         LoadValues();
@@ -65,14 +65,16 @@ public partial class SettingsWindow : Window
         WeComWebhookBox.Text = _config.WeComWebhook;
         BackupEnabledBox.IsChecked = _config.BackupEnabled;
         BackupTimeBox.Text = _config.BackupTime;
-        BackupSendFeishuBox.IsChecked = _config.BackupSendToFeishu;
-        BackupSendWeComBox.IsChecked = _config.BackupSendToWeCom;
+        WebDavUrlBox.Text = _config.WebDavUrl;
+        WebDavUserBox.Text = _config.WebDavUsername;
+        WebDavPasswordBox.Password = _config.WebDavPassword;
+        WebDavDirBox.Text = _config.WebDavDirectory;
         McpEnabledBox.IsChecked = _config.McpEnabled;
         McpPortBox.Text = _config.McpPort.ToString();
-        SyncMyMindMapBox.IsChecked = _config.SyncMyMindMapEnabled;
-        MindMapBaseUrlBox.Text = string.IsNullOrWhiteSpace(_config.MindMapBaseUrl) ? "http://127.0.0.1:17800" : _config.MindMapBaseUrl;
-        MyMindMapTokenBox.Text = _config.MyMindMapToken;
-        EmbedDesktopBox.IsChecked = _config.EmbedDesktop;
+        McpTokenBox.Text = string.IsNullOrWhiteSpace(_config.McpToken) ? _config.ApiToken : _config.McpToken;
+        LoadMcpAddresses();
+        McpPortBox.TextChanged += (_, _) => UpdateMcpEndpoint();
+        McpTokenBox.TextChanged += (_, _) => UpdateMcpEndpoint();
         LockWindowBox.IsChecked = _config.LockWindow;
         AutoStartBox.IsChecked = _config.AutoStart;
         HighPriorityBox.IsChecked = _config.HighPriorityStartup;
@@ -274,9 +276,75 @@ public partial class SettingsWindow : Window
         }
     }
 
+    private void LoadMcpAddresses()
+    {
+        var candidates = LocalAddressCatalog.GetCandidates();
+        var saved = _config.McpAddresses ?? [];
+        var hasSaved = candidates.Any(c => saved.Contains(c.Address, StringComparer.OrdinalIgnoreCase));
+        var defaultCheckAllMesh = candidates.Any(c => c.Kind == LocalAddressKind.Mesh);
+
+        McpAddressPanel.Children.Clear();
+        _mcpAddressChecks.Clear();
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            var candidate = candidates[i];
+            var box = new CheckBox
+            {
+                Content = candidate.Display,
+                IsChecked = hasSaved
+                    ? saved.Contains(candidate.Address, StringComparer.OrdinalIgnoreCase)
+                    : (defaultCheckAllMesh ? candidate.Kind == LocalAddressKind.Mesh : i == 0),
+                Margin = new Thickness(0, 0, 14, 2)
+            };
+            box.Checked += (_, _) => UpdateMcpEndpoint();
+            box.Unchecked += (_, _) =>
+            {
+                if (_guardMcpAddressChecks) return;
+                if (_mcpAddressChecks.All(entry => entry.Box.IsChecked != true))
+                {
+                    _guardMcpAddressChecks = true;
+                    box.IsChecked = true;
+                    _guardMcpAddressChecks = false;
+                    return;
+                }
+                UpdateMcpEndpoint();
+            };
+            _mcpAddressChecks.Add((candidate, box));
+            McpAddressPanel.Children.Add(box);
+        }
+    }
+
+    private List<LocalAddressCandidate> SelectedMcpAddresses()
+    {
+        var selected = _mcpAddressChecks
+            .Where(entry => entry.Box.IsChecked == true)
+            .Select(entry => entry.Candidate)
+            .ToList();
+        return selected.Count > 0 ? selected : [LocalAddressCatalog.GetCandidates()[0]];
+    }
+
+    private int DraftMcpPort() =>
+        int.TryParse((McpPortBox.Text ?? string.Empty).Trim(), out var port) ? port : _config.McpPort;
+
+    private string DraftMcpToken() =>
+        string.IsNullOrWhiteSpace(McpTokenBox.Text) ? _config.ApiToken : McpTokenBox.Text.Trim();
+
     private void UpdateMcpEndpoint()
     {
-        McpEndpointBox.Text = _mcpEndpointProvider();
+        var selected = SelectedMcpAddresses();
+        var port = DraftMcpPort();
+        var prefix = McpEnabledBox.IsChecked == true ? "智能体连接地址：" : "智能体连接地址（启用后生效）：";
+        var lines = selected
+            .Select(candidate => $"http://{candidate.Address}:{port}/mcp（{candidate.Label}）")
+            .ToList();
+        McpEndpointBox.Text = lines.Count == 1
+            ? prefix + lines[0]
+            : prefix + Environment.NewLine + string.Join(Environment.NewLine, lines.Select(line => "  " + line));
+    }
+
+    private void RegenerateMcpToken_Click(object sender, RoutedEventArgs e)
+    {
+        McpTokenBox.Text = Guid.NewGuid().ToString("N");
     }
 
     private void UpdateApiHint()
@@ -379,20 +447,19 @@ public partial class SettingsWindow : Window
                 sb.AppendLine($"本地文件：{result.LocalPath}");
             }
 
-            if (result.FeishuSent)
+            if (result.WebDavUploaded)
             {
-                sb.AppendLine("飞书：已推送");
+                sb.AppendLine($"WebDAV：已上传到 {result.WebDavRemotePath}");
             }
-
-            if (result.WeComSent)
+            else if (string.IsNullOrWhiteSpace(_config.WebDavUrl))
             {
-                sb.AppendLine("企业微信：已推送");
+                sb.AppendLine("WebDAV：未配置，仅保存到本地。");
             }
 
             if (result.Errors.Count > 0)
             {
                 sb.AppendLine();
-                sb.AppendLine("以下渠道失败：");
+                sb.AppendLine("以下步骤失败：");
                 foreach (var err in result.Errors)
                 {
                     sb.AppendLine($"- {err}");
@@ -404,6 +471,132 @@ public partial class SettingsWindow : Window
         finally
         {
             BackupNowButton.IsEnabled = true;
+        }
+    }
+
+    // ===== WebDAV 备份 =====
+
+    private (string Url, string User, string Password, string Dir) CurrentWebDavValues()
+        => ((WebDavUrlBox.Text ?? string.Empty).Trim(),
+            (WebDavUserBox.Text ?? string.Empty).Trim(),
+            WebDavPasswordBox.Password ?? string.Empty,
+            (WebDavDirBox.Text ?? string.Empty).Trim());
+
+    private async void TestWebDav_Click(object sender, RoutedEventArgs e)
+    {
+        TestWebDavButton.IsEnabled = false;
+        WebDavTestStatus.Text = "正在测试连接…";
+        try
+        {
+            var (url, user, password, dir) = CurrentWebDavValues();
+            var result = await _backupService.TestWebDavAsync(url, user, password, dir);
+            WebDavTestStatus.Text = result.Message;
+            if (result.Ok)
+            {
+                await RefreshWebDavBackupsAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            WebDavTestStatus.Text = "连接失败：" + ex.Message;
+        }
+        finally
+        {
+            TestWebDavButton.IsEnabled = true;
+        }
+    }
+
+    private async void RefreshWebDavBackups_Click(object sender, RoutedEventArgs e)
+    {
+        await RefreshWebDavBackupsAsync();
+    }
+
+    private async Task RefreshWebDavBackupsAsync()
+    {
+        var (url, user, password, dir) = CurrentWebDavValues();
+        if (url.Length == 0)
+        {
+            WebDavImportStatus.Text = "请先填写 WebDAV 地址。";
+            return;
+        }
+
+        RefreshWebDavButton.IsEnabled = false;
+        WebDavImportStatus.Text = "正在读取远端备份列表…";
+        try
+        {
+            var entries = await _backupService.ListWebDavBackupsAsync(url, user, password, dir);
+            _webDavBackups = entries;
+            WebDavBackupCombo.ItemsSource = entries.Select(entry => entry.DisplayText).ToList();
+            if (entries.Count > 0)
+            {
+                WebDavBackupCombo.SelectedIndex = 0;
+                WebDavImportStatus.Text = $"共找到 {entries.Count} 个远端备份（最新在前）。";
+            }
+            else
+            {
+                WebDavImportStatus.Text = "远端目录里还没有备份文件。";
+            }
+        }
+        catch (Exception ex)
+        {
+            _webDavBackups = [];
+            WebDavBackupCombo.ItemsSource = null;
+            WebDavImportStatus.Text = "读取失败：" + ex.Message;
+        }
+        finally
+        {
+            RefreshWebDavButton.IsEnabled = true;
+        }
+    }
+
+    private async void ImportWebDavMerge_Click(object sender, RoutedEventArgs e)
+    {
+        await ImportSelectedWebDavBackupAsync(replaceExisting: false);
+    }
+
+    private async void ImportWebDavRestore_Click(object sender, RoutedEventArgs e)
+    {
+        var confirm = MessageBox.Show(this,
+            "确定要用所选备份覆盖当前全部任务吗？\n当前所有任务会被清空，然后替换为该备份里的内容，且无法撤销。",
+            "覆盖导入", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        await ImportSelectedWebDavBackupAsync(replaceExisting: true);
+    }
+
+    private async Task ImportSelectedWebDavBackupAsync(bool replaceExisting)
+    {
+        var index = WebDavBackupCombo.SelectedIndex;
+        if (index < 0 || index >= _webDavBackups.Count)
+        {
+            WebDavImportStatus.Text = "请先刷新列表并选择一个备份文件。";
+            return;
+        }
+
+        var entry = _webDavBackups[index];
+        var (url, user, password, dir) = CurrentWebDavValues();
+        ImportWebDavMergeButton.IsEnabled = false;
+        ImportWebDavRestoreButton.IsEnabled = false;
+        WebDavImportStatus.Text = replaceExisting ? "正在拉取并覆盖导入…" : "正在拉取并合并导入…";
+        try
+        {
+            var count = await _backupService.ImportWebDavBackupAsync(entry, replaceExisting, url, user, password, dir);
+            TasksImported?.Invoke();
+            WebDavImportStatus.Text = replaceExisting
+                ? $"已覆盖导入 {entry.Name}：共 {count} 条任务。"
+                : $"已合并导入 {entry.Name}：新增 {count} 条任务。";
+        }
+        catch (Exception ex)
+        {
+            WebDavImportStatus.Text = "导入失败：" + ex.Message;
+        }
+        finally
+        {
+            ImportWebDavMergeButton.IsEnabled = true;
+            ImportWebDavRestoreButton.IsEnabled = true;
         }
     }
 
@@ -478,7 +671,8 @@ public partial class SettingsWindow : Window
 
     private void CopySkillDoc_Click(object sender, RoutedEventArgs e)
     {
-        var text = McpDocsProvider.BuildSkillDoc(McpEndpointBox.Text.Trim(), _config.ApiToken);
+        var endpoint = $"http://{SelectedMcpAddresses()[0].Address}:{DraftMcpPort()}/mcp";
+        var text = McpDocsProvider.BuildSkillDoc(endpoint, DraftMcpToken());
         if (Helpers.ClipboardHelper.TrySetText(text))
         {
             Helpers.ToastHelper.Show("Skill 文档已复制", this);
@@ -491,7 +685,8 @@ public partial class SettingsWindow : Window
 
     private void CopyMcpConfig_Click(object sender, RoutedEventArgs e)
     {
-        var text = McpDocsProvider.BuildMcpConfigJson(McpEndpointBox.Text.Trim(), _config.ApiToken);
+        var addresses = SelectedMcpAddresses().Select(candidate => candidate.Address).ToList();
+        var text = McpClientConfig.Build(addresses, DraftMcpPort(), DraftMcpToken());
         if (Helpers.ClipboardHelper.TrySetText(text))
         {
             Helpers.ToastHelper.Show("MCP 配置已复制", this);
@@ -541,13 +736,6 @@ public partial class SettingsWindow : Window
 
     /// <summary>通知主窗体执行清空所有任务；返回删除的任务数。</summary>
     public event Func<int>? DeleteAllTasksRequested;
-
-    /// <summary>
-    /// 请求主窗体立即执行一次与 my-mindmap agent 的复习计划同步；返回结果文本。
-    /// 参数是设置面板里当前填写的地址与 Token：用户通常是先点「立即同步」验证通了才点保存，
-    /// 只读已保存配置会拿到旧值（甚至直接提示"未开启同步"）。
-    /// </summary>
-    public event Func<string, string, Task<string>>? MindMapSyncRequested;
 
     private void Save_Click(object sender, RoutedEventArgs e)
     {
@@ -621,6 +809,15 @@ public partial class SettingsWindow : Window
             return;
         }
 
+        var webDavUrlText = (WebDavUrlBox.Text ?? string.Empty).Trim();
+        if (webDavUrlText.Length > 0
+            && (!Uri.TryCreate(webDavUrlText, UriKind.Absolute, out var webDavUri)
+                || (webDavUri.Scheme != Uri.UriSchemeHttp && webDavUri.Scheme != Uri.UriSchemeHttps)))
+        {
+            MessageBox.Show(this, "WebDAV 地址需要以 http:// 或 https:// 开头（留空表示仅本地备份）。", "输入错误", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
         // 校验 MCP 端口
         if (!int.TryParse(McpPortBox.Text.Trim(), out var mcpPort) || mcpPort <= 0 || mcpPort > 65535)
         {
@@ -648,14 +845,15 @@ public partial class SettingsWindow : Window
         _config.WeComWebhook = WeComWebhookBox.Text.Trim();
         _config.BackupEnabled = BackupEnabledBox.IsChecked == true;
         _config.BackupTime = backupTimeText;
-        _config.BackupSendToFeishu = BackupSendFeishuBox.IsChecked == true;
-        _config.BackupSendToWeCom = BackupSendWeComBox.IsChecked == true;
+        _config.WebDavUrl = (WebDavUrlBox.Text ?? string.Empty).Trim();
+        _config.WebDavUsername = (WebDavUserBox.Text ?? string.Empty).Trim();
+        _config.WebDavPassword = WebDavPasswordBox.Password ?? string.Empty;
+        _config.WebDavDirectory = (WebDavDirBox.Text ?? string.Empty).Trim();
         _config.McpEnabled = McpEnabledBox.IsChecked == true;
         _config.McpPort = mcpPort;
-        _config.SyncMyMindMapEnabled = SyncMyMindMapBox.IsChecked == true;
-        _config.MindMapBaseUrl = (MindMapBaseUrlBox.Text ?? string.Empty).Trim();
-        _config.MyMindMapToken = MyMindMapTokenBox.Text.Trim();
-        _config.EmbedDesktop = EmbedDesktopBox.IsChecked == true;
+        _config.McpToken = (McpTokenBox.Text ?? string.Empty).Trim();
+        _config.McpAddresses = SelectedMcpAddresses().Select(candidate => candidate.Address).ToList();
+        _config.EmbedDesktop = true; // 只支持真正的桌面层
         _config.LockWindow = LockWindowBox.IsChecked == true;
         _config.AiEnabled = AiEnabledBox.IsChecked == true;
         _config.AiBaseUrl = (AiBaseUrlBox.Text ?? string.Empty).Trim();
@@ -697,121 +895,6 @@ public partial class SettingsWindow : Window
 
         DialogResult = true;
         Close();
-    }
-
-    private void OpenMindMapAgentProject_Click(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "https://github.com/bubu-LZY/my-mindmap-agent",
-                UseShellExecute = true
-            });
-        }
-        catch (Exception ex)
-        {
-            App.LogError(ex, "SettingsWindow.OpenMindMapAgentProject");
-        }
-    }
-
-    private async void TestMyMindMap_Click(object sender, RoutedEventArgs e)
-    {
-        if (TestMyMindMapButton is null) return;
-        TestMyMindMapButton.IsEnabled = false;
-        MyMindMapTestStatus.Text = "正在测试…";
-        try
-        {
-            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
-            var baseUrl = (MindMapBaseUrlBox?.Text ?? "http://127.0.0.1:17800").Trim().TrimEnd('/');
-            var token = (MyMindMapTokenBox?.Text ?? string.Empty).Trim();
-
-            // 第一步：服务在不在、Token 对不对
-            using (var statusResp = await client.GetAsync($"{baseUrl}/api/status?token={Uri.EscapeDataString(token)}"))
-            {
-                if (!statusResp.IsSuccessStatusCode)
-                {
-                    MyMindMapTestStatus.Text = statusResp.StatusCode == System.Net.HttpStatusCode.Unauthorized
-                        ? "连接失败：Token 无效或已过期（请在 my-mindmap agent 的设置里重新复制）"
-                        : $"连接失败：HTTP {(int)statusResp.StatusCode}";
-                    return;
-                }
-            }
-
-            // 第二步：真正同步要用的复习计划接口。它由对端主界面回答，主界面没打开时会 503 ——
-            // 这一步能提前暴露"能连上、但同步拿不到数据"这种只测 /api/status 看不出来的问题。
-            using (var planResp = await client.GetAsync($"{baseUrl}/api/desk-calendar/review-plan?token={Uri.EscapeDataString(token)}"))
-            {
-                if (!planResp.IsSuccessStatusCode)
-                {
-                    MyMindMapTestStatus.Text = $"已连接，但复习计划取不到：HTTP {(int)planResp.StatusCode}（请打开 my-mindmap agent 主窗口）";
-                    return;
-                }
-
-                var json = await planResp.Content.ReadAsStringAsync();
-                var count = CountReviewTasks(json);
-                MyMindMapTestStatus.Text = count >= 0
-                    ? $"连接成功 ✓（复习任务 {count} 条）"
-                    : "连接成功 ✓（复习计划返回内容无法解析）";
-            }
-        }
-        catch (Exception ex)
-        {
-            MyMindMapTestStatus.Text = "连接失败：" + ex.Message;
-        }
-        finally
-        {
-            if (TestMyMindMapButton is not null) TestMyMindMapButton.IsEnabled = true;
-        }
-    }
-
-    /// <summary>数一下复习计划接口返回的任务条数；解析不出来返回 -1。</summary>
-    private static int CountReviewTasks(string json)
-    {
-        try
-        {
-            using var doc = System.Text.Json.JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("tasks", out var tasks)
-                && tasks.ValueKind == System.Text.Json.JsonValueKind.Array)
-            {
-                return tasks.GetArrayLength();
-            }
-        }
-        catch
-        {
-            // 解析失败按"未知"处理，连接本身是通的
-        }
-
-        return -1;
-    }
-
-    private async void SyncMindMapNow_Click(object sender, RoutedEventArgs e)
-    {
-        if (SyncMindMapNowButton is null) return;
-        SyncMindMapNowButton.IsEnabled = false;
-        SyncMindMapStatus.Text = "正在同步…";
-        try
-        {
-            if (MindMapSyncRequested is null)
-            {
-                SyncMindMapStatus.Text = "同步功能不可用";
-                return;
-            }
-
-            // 用面板里当前填写的地址 / Token 同步，不必先保存（保存会关掉本窗口，反而看不到结果）
-            var baseUrl = (MindMapBaseUrlBox?.Text ?? string.Empty).Trim();
-            var token = (MyMindMapTokenBox?.Text ?? string.Empty).Trim();
-            var result = await MindMapSyncRequested(baseUrl, token);
-            SyncMindMapStatus.Text = result;
-        }
-        catch (Exception ex)
-        {
-            SyncMindMapStatus.Text = "同步失败：" + ex.Message;
-        }
-        finally
-        {
-            if (SyncMindMapNowButton is not null) SyncMindMapNowButton.IsEnabled = true;
-        }
     }
 
     private static bool IsValidWebhookUrl(string? text)

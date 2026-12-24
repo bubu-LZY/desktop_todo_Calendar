@@ -32,6 +32,9 @@ public partial class AiChatPanel : UserControl
         _agent = new AiAgentService(data, syncRoot, configProvider, onDataChanged, hostActions);
         _onDataChanged = onDataChanged;
 
+        // 日志只跟随当前最新对话：每次启动从空日志开始，历史不再保留。
+        AiChatLogService.Reset();
+
         // 系统提示（含当前日期注入）由 AiAgentService.ChatAsync 统一构建，这里只放欢迎气泡。
         AddBubble("你好，可以让我管理任务，例如「明天下午3点开会」「这周有哪些任务」。", isUser: false);
     }
@@ -44,7 +47,7 @@ public partial class AiChatPanel : UserControl
 
     private async void Send_Click(object sender, RoutedEventArgs e) => await SendAsync();
 
-    /// <summary>打开 AI 对话日志查看窗口（最近 7 天，更早的已自动清理）。</summary>
+    /// <summary>打开 AI 对话日志查看窗口（只显示当前最新一段对话，新开对话后自动清空）。</summary>
     private void OpenLog_Click(object sender, RoutedEventArgs e)
     {
         try

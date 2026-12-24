@@ -4,10 +4,11 @@
 
 ## MCP 接口（供外部 AI 客户端连接）
 
-内置 MCP Server（Model Context Protocol，Streamable HTTP 传输），默认端口 `17804`。
+内置 MCP Server（Model Context Protocol，Streamable HTTP 传输），默认端口 `17804`，监听 `0.0.0.0`（基于 `TcpListener`，无需管理员 `netsh http add urlacl`）。
 
-- **端点**：`http://localhost:17804/mcp`
-- **鉴权**：与 HTTP API 共用同一个 Token（`Authorization: Bearer <token>`）
+- **端点**：`http://<本机/局域网/组网 IP>:17804/mcp`（设置面板按「组网 > 局域网 > 其他」自动推荐地址，可多选）
+- **鉴权**：独立 MCP Token（`Authorization: Bearer <token>` 或 `X-Auth-Token`），留空时沿用 HTTP API Token
+- **适用网络**：本机、局域网、EasyTier / Tailscale / ZeroTier / WireGuard / 蒲公英等组网
 - 支持 Claude Desktop / Cursor 等支持 MCP 的客户端直接连接。
 
 ### 可用工具（与 HTTP API 能力完全一致）
@@ -21,16 +22,52 @@
 | `complete_task` | 标记完成 | `id`(必填) |
 | `uncomplete_task` | 取消完成 | `id`(必填) |
 | `batch_tasks` | 批量增删改查 | `operations`(数组) |
+| `get_task_stats` | 区间统计（完成率、按日分布） | `range`、`start`、`end` |
+| `daily_briefing` | 今日简报（今天 / 逾期 / 明天） | `date`(可选) |
+| `move_overdue_tasks` | 把逾期未完成任务批量改期 | `to`、`before`、`from` |
+| `ai_chat` | 用自然语言让 AI 调工具完成任务 | `message`、`sessionId`、`resetSession` |
+| `get_notification_settings` | 查看提醒 / 推送 / 报告设置（webhook 脱敏） | 无 |
+| `update_notification_settings` | 修改飞书 / 企微 webhook、每日汇总提醒、逾期预警、定时报告 | 见工具说明 |
+| `send_push_message` | 立即推送一条自定义消息到飞书 / 企微 | `message`、`title`、`channel` |
+| `get_app_status` | 应用状态：版本 / API / MCP 地址 / 模型 / 开关摘要 | 无 |
+| `get_backup_settings` | 查看备份与 WebDAV 设置（密码脱敏） | 无 |
+| `update_backup_settings` | 修改备份时间与 WebDAV 配置 | `backupEnabled`、`backupTime`、`webDavUrl`、`webDavUsername`、`webDavPassword`、`webDavDirectory` |
+| `list_webdav_backups` | 列出 WebDAV 远端备份 | 无 |
+| `import_webdav_backup` | 从 WebDAV 拉取备份导入（合并 / 覆盖） | `name`、`mode`(merge/replace)、`confirm` |
+| `get_ai_settings` / `update_ai_settings` | 查看 / 修改 AI 模型、温度、思考模式等 | `baseUrl`、`apiKey`、`model`、`temperature`、`thinkingEnabled`、`autoCompleteUrl` |
+| `update_desktop_settings` | 锁定窗口位置 / 开机自启 | `lockWindow`、`autoStart` |
+| `refresh_holidays` | 立即刷新节假日数据 | 无 |
+| `delete_all_tasks` | 清空全部任务（需显式确认） | `confirm`(必须为 true) |
+| `get_app_status` | 应用状态：版本 / API / MCP 地址 / 模型 / 开关摘要 | 无 |
+| `get_backup_settings` | 查看备份与 WebDAV 设置（密码脱敏） | 无 |
+| `update_backup_settings` | 修改备份时间与 WebDAV 配置 | `backupEnabled`、`backupTime`、`webDavUrl`、`webDavUsername`、`webDavPassword`、`webDavDirectory` |
+| `list_webdav_backups` | 列出 WebDAV 远端备份 | 无 |
+| `import_webdav_backup` | 从 WebDAV 拉取备份导入（合并 / 覆盖） | `name`、`mode`(merge/replace)、`confirm` |
+| `get_ai_settings` / `update_ai_settings` | 查看 / 修改 AI 模型、温度、思考模式等 | `baseUrl`、`apiKey`、`model`、`temperature`、`thinkingEnabled`、`autoCompleteUrl` |
+| `update_desktop_settings` | 锁定窗口位置 / 开机自启 | `lockWindow`、`autoStart` |
+| `refresh_holidays` | 立即刷新节假日数据 | 无 |
+| `delete_all_tasks` | 清空全部任务（需显式确认） | `confirm`(必须为 true) |
+| `get_notification_settings` | 查看提醒 / 推送 / 报告设置（webhook 脱敏） | 无 |
+| `update_notification_settings` | 修改飞书 / 企微 webhook、每日汇总提醒、逾期预警、定时报告 | 见工具说明 |
+| `send_push_message` | 立即推送一条自定义消息到飞书 / 企微 | `message`、`title`、`channel` |
 
 ### MCP 配置 JSON（一键复制）
 
-在设置面板点击「复制 MCP 配置 JSON」，得到（已含鉴权 Token）：
+在设置面板勾选一个或多个地址（例如同时勾选 EasyTier 组网 IP 与局域网 IP），点击「复制 MCP 配置 JSON」，得到（已含鉴权 Token，每个地址生成一个条目）：
 
 ```json
 {
   "mcpServers": {
-    "micaagenda": {
-      "url": "http://localhost:17804/mcp",
+    "desktop_todo_Calendar": {
+      "type": "http",
+      "url": "http://<组网或局域网 IP>:17804/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
+    },
+    "desktop_todo_Calendar_2": {
+      "type": "http",
+      "url": "http://<另一个 IP>:17804/mcp",
       "headers": {
         "Authorization": "Bearer <token>"
       }
@@ -181,21 +218,26 @@ curl -X POST -d '' -H "X-Auth-Token: $TOKEN" "$BASE/api/tasks/<id>/complete"
 
 > **开机补发**：两个「今天已推」标记都会持久化到本地（`reminder-state.json`）。若电脑在提醒时间前关机，开机自启后程序会自动检查——当天尚未推送且已过时间，则立即补发一次；若还没到点则正常等待。汇总与预警各自独立计一次，早上收过汇总不影响晚上收到预警。
 
-## 自动备份
+## 自动备份（本地 + WebDAV）
 
-每天到点自动把**全年任务**导出为 JSON，保存到本地并推送飞书/企微。相关配置：
+每天到点自动把**全年任务**导出为 JSON，保存到本地，并在配置了 WebDAV 时自动上传到远端目录。相关配置：
 
 ```json
 {
   "BackupEnabled": true,
-  "BackupTime": "23:00"
+  "BackupTime": "23:00",
+  "WebDavUrl": "https://dav.example.com/dav/",
+  "WebDavUsername": "user",
+  "WebDavPassword": "app-password",
+  "WebDavDirectory": "MicaAgenda"
 }
 ```
 
 - `BackupTime`：每天备份时间（HH:mm）。
-- 本地备份文件保存在 `%AppData%\MicaAgenda\backups\`，文件名形如 `micaagenda-backup-2026-20260825-230000.json`。
-- **企业微信**：直接推送完整 JSON 文件（通过 webhook 上传文件接口）。
-- **飞书**：飞书机器人 webhook 不支持发文件，因此以 JSON 文本形式推送（内容超长会自动截断，完整文件请用企微渠道或本地备份）。
+- 本地备份文件保存在 `%AppData%\MicaAgenda\backups\`，文件名形如 `micaagenda-backup-2026-20260825-230000.json`，保留最近 30 份。
+- **WebDAV**：兼容坚果云 / Nextcloud / OwnCloud / Alist / 群晖等支持 Basic Auth 的 WebDAV 服务；上传前自动 MKCOL 创建远端目录；备份文件同样以 `micaagenda-backup-*.json` 命名。
+- **从 WebDAV 拉取导入**：设置面板「刷新列表」列出远端备份（最新在前），可选择「导入所选（合并）」或「覆盖导入（清空后恢复）」。
+- 备份不再推送飞书 / 企业微信（飞书 / 企微 webhook 仅用于提醒与报告）。
 
 > **开机补备份**：备份状态持久化到 `backup-state.json`。电脑关机重启后，若当天尚未备份且已过备份时间，自启时立即补一次备份。
 
@@ -203,9 +245,9 @@ curl -X POST -d '' -H "X-Auth-Token: $TOKEN" "$BASE/api/tasks/<id>/complete"
 
 在应用设置面板中提供三个按钮：
 
-- **立即备份**：手动触发一次备份（导出 + 推送飞书/企微）。
+- **立即备份**：手动触发一次备份（导出到本地；配置了 WebDAV 时同时上传）。
 - **导出 JSON**：把全年任务导出为 JSON 文件到任意位置。
-- **导入 JSON**：从 JSON 文件导入任务（按任务 Id 去重合并，已存在的跳过）。
+- **导入 JSON**：从 JSON 文件导入任务（按任务 Id 去重合并，已存在的跳过）；WebDAV 备份还支持覆盖导入。
 
 导出的 JSON 结构：
 

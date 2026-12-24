@@ -92,7 +92,7 @@ public partial class MainWindow : Window
     private const double MinWindowHeight = 240.0;
 
     /// <summary>外壳 Shell 的圆角半径（与 MainWindow.axaml 里 Shell 的 CornerRadius 一致，单位 dp）。</summary>
-    private const double ShellCornerRadius = 22.0;
+    private const double ShellCornerRadius = 10.0;
 
     // ===== Windows 10 亚克力材质 + 窗口外形裁剪 =====
     //
@@ -131,7 +131,6 @@ public partial class MainWindow : Window
     private readonly CalendarDataStore _store = new();
     private readonly ChinaHolidayService _holidayService = new();
     private DispatcherTimer? _saveTimer;
-    private System.Threading.Timer? _gcTrimTimer;
     private readonly Services.MouseDismissHook _aiDismissHook = new();
 
     // ===== 窗口几何（位置 / 尺寸）记忆 =====
@@ -173,7 +172,6 @@ public partial class MainWindow : Window
     private ReminderService? _reminderService;
     private BackupService? _backupService;
     private ReportService? _reportService;
-    private MindMapReviewSyncService? _mindMapSyncService;
     private UpdateService? _updateService;
     // 更新流程一次只跑一条：自动检查与设置面板的手动「检查更新」可能同时按下，
     // 撞在一起会弹两个窗、下两份包。
@@ -205,19 +203,24 @@ public partial class MainWindow : Window
         // 桌面小部件不允许用「×」或 Alt+F4 / Cmd+W 关闭：任何模式下都阻断关闭。
         Closing += (_, e) => e.Cancel = !_allowClose;
 
-        // 嵌入桌面模式下首帧不得抢焦点 / 激活。
-        if (_config.EmbedDesktop)
-        {
-            ShowActivated = false;
-        }
+        // 真正的桌面层：窗口永远不抢焦点 / 激活，任何模式下都不浮到其他窗口之上。
+        ShowActivated = false;
 
-        // 与 WPF 宿主对齐的首屏流程：先空数据渲染出来，再异步加载真实数据。
-        _viewModel = new MainViewModel(new CalendarData(), syncRoot: _syncRoot);
-        DataContext = _viewModel;
+        // 首屏流程：数据、主题与窗口记忆在构造函数末尾同步载入（见 InitializeSynchronously），
+        // 保证窗口第一次显示时就是用户保存的主题与位置，而不是先画一帧默认「米黄」再切主题。
+
+        // 与 Notes 一致：桌面层子窗口的拖动 / 缩放不走系统 BeginMoveDrag / BeginResizeDrag
+        // （那两条路会请求激活与抬升，表现就是"点一下窗口就浮起来 / 置顶"）。
+        // 这里改为直接修改 Position / Width / Height，并由自己接管指针捕获与松手。
+        Shell.PointerReleased += Shell_PointerReleased;
+        Shell.PointerCaptureLost += (_, _) => EndShellDrag();
 
         Opened += OnOpened;
         _tray = new TrayIconService(ShowCalendar, OpenSettings, ExitApplication);
-        _ = InitializeAsync();
+
+        // 用户一旦自己滚轮 / 点击时间轴，就放弃「首屏定位到今天」的自动校正，避免和用户抢位置。
+        MonthScrollViewer.PointerWheelChanged += (_, _) => CancelAnchorScroll();
+        MonthScrollViewer.AddHandler(PointerPressedEvent, (_, _) => CancelAnchorScroll(), RoutingStrategies.Tunnel);
 
         // 自动保存改成「脏了才启动的一次性防抖」：MarkDirty 会触发 IsDirty 的 PropertyChanged，
         // 宿主订阅它并启动 2 秒单次定时器（见 SubscribeAutoSave），干净状态下零定时器唤醒。
@@ -241,6 +244,55 @@ public partial class MainWindow : Window
             _boundsSaveTimer.Stop();
             PersistBoundsIfChanged();
         };
+
+        // 先同步把真实数据 / 主题 / 窗口位置准备好，再开始异步收尾（节假日、服务、更新检查）
+        InitializeSynchronously();
+        _ = InitializeAsync();
+    }
+
+    /// <summary>
+    /// 首屏同步初始化：载入日历数据、建立 ViewModel、应用主题与窗口记忆。
+    /// 放在窗口显示之前完成，避免「先按默认米黄主题画一帧，数据到位后再切主题」的闪烁，
+    /// 也避免窗口先出现在默认位置再跳到记忆位置。
+    /// </summary>
+    private void InitializeSynchronously()
+    {
+        CalendarData data;
+        try
+        {
+            // 数据文件是纯 JSON 且很小；用 Task.Run 包一层，避免在 UI 线程上同步阻塞
+            // async 文件读取的续体（会死锁）。
+            data = Task.Run(() => _store.LoadAsync()).GetAwaiter().GetResult();
+        }
+        catch (CalendarDataLoadException ex)
+        {
+            // 数据文件损坏，已隔离改名留存。以空数据继续运行，但全程关闭自动保存。
+            AppLog.Error(ex, "MainWindow.Initialize.Load");
+            _suppressAutoSave = true;
+            data = new CalendarData();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error(ex, "MainWindow.Initialize.LoadUnexpected");
+            data = new CalendarData();
+        }
+
+        _viewModel = new MainViewModel(data, syncRoot: _syncRoot);
+        _viewModel.TimelineRebuilt += OnTimelineRebuilt;
+        SubscribeAutoSave();
+        DataContext = _viewModel;
+
+        // 构造期就可能已经变脏（周期地平线补实例），补一次落盘
+        if (_viewModel.IsDirty && _saveTimer is not null)
+        {
+            _saveTimer.Start();
+        }
+
+        // 在窗口显示之前应用已保存的主题 / 透明度 / 窗口位置尺寸
+        ApplySettingsToWindow();
+
+        // 首屏定位到今天所在月份（容器要等窗口显示并布局完才生成，内部用定时器重试）
+        ScheduleScrollToAnchor();
     }
 
     /// <summary>
@@ -297,70 +349,32 @@ public partial class MainWindow : Window
     {
         try
         {
-            CalendarData data;
-            try
-            {
-                data = await _store.LoadAsync();
-            }
-            catch (CalendarDataLoadException ex)
-            {
-                // 数据文件损坏，已隔离改名留存。以空数据继续运行（挂件不能因为读不出文件就起不来），
-                // 但全程关闭自动保存 —— 否则空数据会立刻在原路径新建一个空文件，用户会误以为数据没了。
-                AppLog.Error(ex, "MainWindow.Initialize.Load");
-                _suppressAutoSave = true;
-                data = new CalendarData();
-            }
-
+            // 数据 / 主题 / 窗口记忆已在构造函数里同步准备好（InitializeSynchronously），
+            // 这里只做异步收尾：节假日（可能联网）、AI 面板、后台服务与更新检查。
             var year = DateOnly.FromDateTime(DateTime.Now).Year;
             var holidays = await _holidayService.LoadCachedOrEmbeddedAsync(year);
-            _viewModel = new MainViewModel(data, holidays: holidays, syncRoot: _syncRoot);
-            _viewModel.ReviewTaskDeleted += NotifyReviewDeletion;
-            _viewModel.ReviewTaskStatusChanged += OnReviewTaskStatusChanged;
-            // 时间轴 / 年视图结构每次重建（换月、点「今天」）后都要把视口拉回锚点月。
-            // 桌面端以前完全没订阅这个事件，而月/年视图的"正在看哪个月"是由滚动位置表达的，
-            // 于是点「今天」只改了 ViewModel 状态、画面一动不动。
-            _viewModel.TimelineRebuilt += OnTimelineRebuilt;
-            _viewModel.WeekScrollHeadTrimmed += OnWeekScrollHeadTrimmed;
-            _viewModel.WeekScrollHeadPrepended += OnWeekScrollHeadPrepended;
-            SubscribeAutoSave();
+            _viewModel?.SetHolidays(holidays);
 
-            // 构造期就可能已经变脏（周期地平线补实例），而 SubscribeAutoSave 只对**之后**的
-            // 变化生效 —— 不补这一下，新补出来的实例要等用户下次改动才会落盘。
-            // 落了盘，数据文件才是"自洽"的（否则每次启动都要重新算一遍地平线）。
-            if (_viewModel.IsDirty && _saveTimer is not null)
+            if (_viewModel is not null)
             {
-                _saveTimer.Start();
+                // 右上角迷你 AI 对话卡片：注入数据与配置，与 MCP 的 AI 工具共用同一套任务执行逻辑。
+                AiPanel.Initialize(_viewModel.Data, _syncRoot, () => _config, OnDataChangedFromApi, CreateHostActions());
             }
-
-            DataContext = _viewModel;
-
-            // 右上角迷你 AI 对话卡片：注入数据与配置，与 MCP 的 AI 工具共用同一套任务执行逻辑。
-            AiPanel.Initialize(_viewModel.Data, _syncRoot, () => _config, OnDataChangedFromApi, CreateHostActions());
-
-            // 首屏也要定位一次：时间轴是以今天为中心往前多铺了一个月，
-            // 不想办法滚一下，第一眼看到的是上个月。
-            Dispatcher.UIThread.Post(() => ScrollViewportToAnchor(0), DispatcherPriority.Loaded);
 
             // 先把开机启动相关的诉求落实到本次运行（Windows 专属）。
             ApplyStartupOptions();
 
-            // 数据就位后再启动后台服务（与 WPF 宿主同序）：API/MCP/提醒/备份/报告/思维导图同步。
+            // 数据就位后再启动后台服务（与 WPF 宿主同序）：API/MCP/提醒/备份/报告。
             StartServices();
 
-            // 应用已保存的视觉设置：背景模式 / 透明度 / 按视图记忆的窗口位置尺寸 + 同步工具栏控件。
+            // 幂等再同步一次视觉设置（首帧已在构造函数应用过；这里兜底构造函数中
+            // 因窗口句柄 / 屏幕信息尚未就绪而跳过的部分，例如窗口位置尺寸）。
             ApplySettingsToWindow();
 
-            // 长驻挂件空闲时定期做一次「优化式」非阻塞 GC，把工作集还给系统。
-            // 日历重建 / 任务增删改是高频短生命周期分配，默认并发 GC 会把已分配但未触达的内存
-            // 留在进程里，导致常驻内存越堆越高；Optimized 模式只在确实有垃圾时收集，不打断交互。
-            _gcTrimTimer = new System.Threading.Timer(
-                _ => GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false),
-                null,
-                TimeSpan.FromMinutes(3),
-                TimeSpan.FromMinutes(3));
+            // 节假日到位后布局可能微调，再确认一次视口定位到今天所在月份
+            ScheduleScrollToAnchor();
 
-            // 启动后自动查一次新版本（默认开启）。延迟几秒：先让首屏和「嵌入桌面」的置底
-            // 稳定下来，再谈弹窗，免得开机瞬间就被一个对话框糊住。
+            // 启动后自动查一次新版本（默认开启）。延迟几秒，免得开机瞬间被弹窗糊住。
             if (_config.AutoCheckUpdate)
             {
                 _ = CheckForUpdatesAfterStartupAsync();
@@ -368,7 +382,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            // 数据加载失败不应崩溃：保持空数据，宿主仍可显示
+            // 初始化失败不应崩溃：保持已有数据，宿主仍可显示
             AppLog.Error(ex, "MainWindow.Initialize");
         }
     }
@@ -382,6 +396,13 @@ public partial class MainWindow : Window
             ApplyBackground();
             ApplyDesktopEmbed();
 
+            // 构造函数里若因平台尚未就绪没能应用窗口记忆，这里（原生窗口已就绪）补一次
+            if (!_startupBoundsApplied)
+            {
+                ApplyWindowBounds(GetStartupBounds());
+                _startupBoundsApplied = true;
+            }
+
             // 位置 / 尺寸变化的监听：必须在原生窗口就绪之后装（见方法注释）。
             InstallBoundsWatcher();
 
@@ -391,9 +412,8 @@ public partial class MainWindow : Window
             // 首帧的 SizeChanged 未必赶在 Opened 之前到（或不触发），这里按当前宽度定一次版式。
             UpdateResponsiveLayout();
 
-            // 默认视图就是年视图时，月卡要等这次布局后才量得出实际列宽，
-            // Loaded 优先级补一次字号回填（UpdateResponsiveLayout 里 Bounds 还是 0 会跳过）。
-            Dispatcher.UIThread.Post(UpdateYearFontScale, DispatcherPriority.Loaded);
+            // 窗口真正显示、布局完成后再把视口定位到今天所在月份（等本轮布局结束再开始重试）
+            Dispatcher.UIThread.Post(ScheduleScrollToAnchor, DispatcherPriority.Loaded);
         }
         catch (Exception ex)
         {
@@ -405,8 +425,8 @@ public partial class MainWindow : Window
     /// 监听窗口几何变化，交给防抖定时器落盘。
     ///
     /// <para><b>为什么不用 Avalonia 的 <c>PositionChanged</c>。</b>实测（1.11 系列）拖动过程中它
-    /// <b>一次都不触发</b> —— 我们这条拖动路径是自定义标题栏里的 <c>BeginMoveDrag</c>，
-    /// 走的是原生拖拽，Avalonia 侧的位置属性直到拖拽结束后才被同步，事件也就跟着不来。
+    /// <b>一次都不触发</b> —— 我们这条拖动路径是自己按屏幕坐标直接改 <c>Position</c>，
+    /// 走的是 Win32 原生窗口移动，Avalonia 侧的位置属性直到拖拽结束后才被同步，事件也就跟着不来。
     /// 而 <c>SizeChanged</c> 是可靠的（拖右下角缩放时会连续触发），所以两条一起用：
     /// 尺寸靠 Avalonia 事件，位置靠本类自己装的 Win32 事件钩子。</para>
     ///
@@ -462,8 +482,8 @@ public partial class MainWindow : Window
     /// "重启后位置还在"：</para>
     /// <list type="number">
     /// <item>Win32 <c>WM_QUERYENDSESSION</c> / <c>WM_ENDSESSION</c>：最标准的一条。窗口过程
-    /// 已经被本程序子类化（原本只为吃掉最小化消息，见
-    /// <see cref="DesktopEmbedService.GuardAgainstMinimize"/>），顺路把这两个消息也接出来。</item>
+    /// 已经被本程序子类化（负责拦截最小化并转发关机消息，见
+    /// <see cref="DesktopEmbedService.InstallSessionEndWatch"/>），顺路把这两个消息也接出来。</item>
     /// <item><c>AppDomain.ProcessExit</c>：最后一道防线。进程无论怎么被收走都会走这里，
     /// 覆盖面最广 —— 包括上面那条钩子因为句柄重建而没挂上的情况。</item>
     /// </list>
@@ -546,41 +566,30 @@ public partial class MainWindow : Window
         var handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
         if (handle != IntPtr.Zero)
         {
-            _lastHandleFromAvalonia = true;
             return handle;
         }
 
         // Avalonia 交不出句柄（原生窗口被重建 / 销毁，典型是刚被「显示桌面」收走时），
         // 这时绝不能放弃 —— 否则看门狗就在空转，窗口再也回不来。
         // 退回 Win32 层按进程 ID 直接找：拿到的是此刻真实存在的窗口。
-        _lastHandleFromAvalonia = false;
         return DesktopEmbedService.FindOwnMainWindow();
     }
 
-    /// <summary>上一次句柄是不是来自 Avalonia（false = 走了 Win32 枚举兜底）。诊断用。</summary>
-    private bool _lastHandleFromAvalonia = true;
-
     /// <summary>
-    /// 又有人来启动程序了：把已经在跑的这个窗口叫到前面来，别让用户以为点了没反应。
-    ///
-    /// 先走一遍 Avalonia 的常规激活，再补一次带「借前台锁」的 RequestForeground ——
-    /// 嵌入桌面时窗口本来就压在底下，单靠 Activate 通常抢不到前台。
+    /// 又有人来启动程序了：只把隐藏的窗口显示出来，绝不抢前台、绝不抬到别的窗口之上。
+    /// 桌面层窗口跟着桌面一起露出来，用户按 Win+D 就能看到。
     /// </summary>
     internal void BringToFront()
     {
         try
         {
-            Activate();
-
-            var hwnd = NativeHandle();
-            if (hwnd != IntPtr.Zero)
+            if (!IsVisible)
             {
-                DesktopEmbedService.RequestForeground(hwnd);
+                Show();
             }
         }
         catch (Exception ex)
         {
-            // 抢不到前台只是少了点贴心，不影响主流程。
             AppLog.Error(ex, "MainWindow.BringToFront");
         }
     }
@@ -603,30 +612,15 @@ public partial class MainWindow : Window
         // Linux：Closing 已阻断关闭；去掉按钮需要无边框/EWMH，留待托盘阶段一起处理。
     }
 
+    /// <summary>
+    /// 挂到真正的桌面层（Windows）。只支持桌面层，没有置顶 / 置底 / 普通层级切换。
+    /// 非 Windows 平台没有对应的系统桌面宿主，保持普通窗口（macOS 走 AppKit 降级）。
+    /// </summary>
     private void ApplyDesktopEmbed()
     {
         if (OperatingSystem.IsWindows())
         {
-            // 先起看门狗：此刻句柄未必就绪（Avalonia 的原生窗口可能还没建好），看门狗拿到句柄后
-            // 会自己把样式补齐，不依赖这一次调用是否成功。
-            StartChromeWatchdog();
-
-            var hwnd = NativeHandle();
-            if (hwnd == IntPtr.Zero)
-            {
-                return;
-            }
-
-            DesktopEmbedService.HideFromTaskbar(hwnd);
-
-            if (_config.EmbedDesktop)
-            {
-                DesktopEmbedService.EmbedToDesktop(hwnd);
-            }
-            else
-            {
-                DesktopEmbedService.SetNoActivateStyle(hwnd, false);
-            }
+            StartDesktopLayerWatch();
 
             if (_config.LockWindow)
             {
@@ -635,16 +629,20 @@ public partial class MainWindow : Window
         }
         else if (OperatingSystem.IsMacOS())
         {
-            MacDesktopEmbedService.ApplyTo(this, _config.EmbedDesktop);
+            MacDesktopEmbedService.ApplyTo(this, true);
         }
     }
 
     /// <summary>
-    /// 启动窗口外观看门狗（Windows 专属）。不管有没有开嵌入都跑：
-    /// 开了嵌入时负责把窗口压回最底层，没开时至少保证「×」等标题栏按钮不会自己回来。
-    /// 所有操作都幂等，"样式已是目标值"时只是一两次 GetWindowLong，代价可以忽略。
+    /// 低频桌面层保活巡检（1 秒一次，窗口隐藏时停表）。
+    ///
+    /// <para>与旧方案的本质区别：旧方案每 200ms 遍历全系统 Z 序、扫描桌面层窗口、
+    /// 重放样式、发 ShowWindow 还原、还挂前台事件钩子 —— 这是用户感觉卡顿的主要来源。
+    /// 现在窗口是桌面宿主的子窗口，Win+D 不会把它收走，巡检只需一次
+    /// <c>IsWindow + GetParent</c>（见 <see cref="DesktopLayer.EnsureAttached"/>），
+    /// 只有 Explorer 重启 / Avalonia 重建原生窗口时才真正重挂。</para>
     /// </summary>
-    private void StartChromeWatchdog()
+    private void StartDesktopLayerWatch()
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -654,45 +652,49 @@ public partial class MainWindow : Window
         if (!_embedWatchdogHooked)
         {
             _embedWatchdogHooked = true;
-            // 间隔 200ms。
-            //
-            // 为什么不能放宽到秒级：用户实测点「显示桌面」后要等 1~2 秒窗口才回来，
-            // 说明前台事件钩子（InstallForegroundWatch）在「显示桌面」这条路径上并不可靠 ——
-            // Win+D / 右下角细条把 WorkerW 提上来的同时，前台窗口可能根本没变（或事件没按预期送到），
-            // 于是只能靠轮询兜底。200ms 是"体感无延迟"和"开销可控"的平衡点：
-            // 一秒 5 次、每次几个只读调用（样式已是目标值就提前返回），远低于 UI 刷新本身的开销。
-            //
-            // 事件钩子仍然保留：它在前台真正切换时能立刻纠一次 Z 序（比如用户切到别的应用），
-            // 把「显示桌面」这类前台不变的场景交给 200ms 轮询兜底。
-            _embedWatchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            _embedWatchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1000) };
             _embedWatchdog.Tick += (_, _) =>
             {
                 try
                 {
-                    ReinforceWindowChrome();
+                    if (IsVisible)
+                    {
+                        ReinforceDesktopLayer();
+                    }
+                    else
+                    {
+                        _embedWatchdog?.Stop();
+                    }
                 }
                 catch (Exception ex)
                 {
-                    AppLog.Error(ex, "ChromeWatchdog");
+                    AppLog.Error(ex, "DesktopLayerWatch");
                 }
             };
 
-            // 前台窗口一变（含「显示桌面」把桌面提为前台）就立刻纠一次 Z 序，
-            // 这样窗口被桌面层盖住的瞬间就能回来，不用等 2s 的下一轮 tick。
-            DesktopEmbedService.InstallForegroundWatch(() =>
+            PropertyChanged += (_, e) =>
             {
-                try
+                if (e.Property != IsVisibleProperty)
                 {
-                    ReinforceWindowChrome();
+                    return;
                 }
-                catch (Exception ex)
+
+                if (IsVisible)
                 {
-                    AppLog.Error(ex, "ForegroundWatch");
+                    ReinforceDesktopLayer();
+                    _embedWatchdog?.Start();
                 }
-            });
+                else
+                {
+                    _embedWatchdog?.Stop();
+                }
+            };
         }
 
-        _embedWatchdog?.Start();
+        if (IsVisible)
+        {
+            _embedWatchdog?.Start();
+        }
     }
 
     // ===== 行内输入框抢焦点 =====
@@ -728,56 +730,13 @@ public partial class MainWindow : Window
     }
 
     /// <summary>上一次写看门狗体检日志的时刻（限流用）。</summary>
-    private static DateTime _lastHealthLogAt = DateTime.MinValue;
-
     /// <summary>
-    /// 每 tick 记录一次看门狗的"体检结果"，供真实环境复现时定位。
+    /// 把窗口重新确认在桌面层（幂等、极轻）。
     ///
-    /// 之所以需要它：窗口"消失"在开发环境里复现不出来（四条权威路径实测全都免疫），
-    /// 只能靠现场日志反推。它回答三个关键问题：
-    /// 句柄是 Avalonia 给的还是 Win32 枚举兜底的（暴露"句柄失效"这个根因）、
-    /// 窗口此刻到底是什么形态（最小化 / 隐藏 / 正常）、还原指令发出去后有没有落地。
+    /// 只做三件事：保证挂在桌面宿主下、补回系统按钮裁切、按输入状态维持
+    /// <c>WS_EX_NOACTIVATE</c>。不碰任何顶层 Z 序，因此绝不会把窗口抬到别的程序上面。
     /// </summary>
-    private void LogWatchdogHealth(IntPtr hwnd)
-    {
-        var now = DateTime.UtcNow;
-        if ((now - _lastHealthLogAt).TotalSeconds < 3)
-        {
-            return;
-        }
-
-        _lastHealthLogAt = now;
-
-        var hidden = DesktopEmbedService.IsHiddenOrMinimized(hwnd);
-        // 只在"窗口确实异常"时记，正常态不必刷屏。
-        if (!hidden)
-        {
-            return;
-        }
-
-        DesktopEmbedService.LogRestoreEvent(
-            hwnd,
-            $"health src={(_lastHandleFromAvalonia ? "avalonia" : "win32-enum")}");
-    }
-
-    /// <summary>
-    /// 同一个看门狗 tick 内允许的还原重试次数。
-    ///
-    /// 「显示桌面」施压是持续性的，一次 ShowWindow 可能刚好落在两次施压的缝里被立刻压回。
-    /// 等下一个 200ms tick 太慢（用户能明显看到窗口消失一段时间），所以在 tick 内小步重试。
-    /// 次数不能大：这里是 UI 线程，重试多了会反过来卡住界面。
-    /// </summary>
-    private const int RestoreRetryPerTick = 3;
-
-    /// <summary>
-    /// 把窗口外观重新拉回"桌面小部件"该有的样子（幂等，随时可重复调用）。
-    ///
-    /// 宿主与系统会在某些时机（点击激活、改尺寸、DPI 变化、切换窗口状态）重写窗口样式：
-    /// 把标题栏系统按钮（尤其是"×"）放回来，或者抹掉 WS_EX_NOACTIVATE —— 用户看到的就是
-    /// 「叉号自己回来了」「不再是内嵌的了」。与其去堵每一个触发点，不如周期性重放；
-    /// 这里用到的四个方法在"样式已是目标值"时都是空操作，一次调用只多一两次 GetWindowLong。
-    /// </summary>
-    private void ReinforceWindowChrome()
+    private void ReinforceDesktopLayer()
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -790,102 +749,47 @@ public partial class MainWindow : Window
             return;
         }
 
-        // ===== 免疫「显示桌面」：摘样式 + 还原，且必须"摘 → 还原 → 再摘" =====
-        //
-        // Win+D / 任务栏右键 / 右下角细条会把所有普通顶层窗口收走，本窗口没有任务栏按钮，
-        // 被收走后用户无法找回。两道防线交替上：
-        //
-        //  ① 摘掉 WS_MINIMIZEBOX / WS_SYSMENU，让批量最小化从源头跳过本窗口；
-        //  ② 万一还是被带走（最小化 或 WS_VISIBLE 被清零），无激活还原。
-        //
-        // 关键在于 ① 要做两次：实测（app-error.log 的 ShowDesktopWatchdog 记录）发现，
-        // 还原用的 SW_RESTORE 会连带<b>重建非客户区</b>，把刚摘掉的 WS_MINIMIZEBOX 又写回来 ——
-        // 于是下一轮 tick 里窗口又是"可最小化"的，系统随时能在还原的那条缝里再收一次，
-        // 表现为"窗口一直反复消失"。所以还原之后必须立刻再摘一遍，把状态收敛干净。
-        //
-        // 这两步都不能只在启动时做一次：宿主在激活、改尺寸、DPI 变化、从托盘 Show() 等时机
-        // 都会把样式写回去，所以必须周期性重放。托盘「隐藏」会先开 SuppressAutoRestore 闸门，
-        // 不会被这里的还原立刻拉回来。
-        // 看门狗每 tick 的体检。窗口"消失"却查不到原因时，这条是唯一的现场证据：
-        // 它记下句柄来源（Avalonia 还是 Win32 枚举兜底）和窗口的真实形态。
-        // 限流 3 秒一条，避免高频 tick 把日志刷爆。
-        LogWatchdogHealth(hwnd);
+        var generation = DesktopLayer.Generation;
+        if (!DesktopLayer.EnsureAttached(hwnd, this, out var reason))
+        {
+            AppLog.Error(null, $"DesktopLayer.EnsureAttached: {reason}");
+            return;
+        }
+
+        if (generation != 0 && generation != _lastDesktopGeneration)
+        {
+            _lastDesktopGeneration = generation;
+            AppLog.Error(null, $"DesktopLayer: 宿主已更换（第 {generation} 代），挂件已重新挂载");
+        }
 
         DesktopEmbedService.RemoveCaptionButtons(hwnd);
         DesktopEmbedService.HideFromTaskbar(hwnd);
 
-        // 第三道（也是唯一真正闭环的）防线：把最小化消息在窗口过程里直接吃掉。
-        //
-        // 前两道 —— 摘 WS_MINIMIZEBOX + 事后还原 —— 都只能"减少被收走的概率"或
-        // "事后补救"，而「显示桌面」的施压是连续的，补救永远慢半拍（实测最坏 200ms 窗口期，
-        // 用户看到的就是闪一下没了）。装钩子之后窗口从未进入最小化态，问题从根上消失。
-        //
-        // 句柄会变（Avalonia 重建原生窗口），所以每 tick 调一次；方法内部幂等，句柄没变时
-        // 只做一次句柄比较。
-        DesktopEmbedService.GuardAgainstMinimize(hwnd);
-
-        if (DesktopEmbedService.RestoreIfMinimized(hwnd))
-        {
-            // 真的发生了还原才记一条。这是「显示桌面把窗口带走了」的现场证据：
-            // 日志里这条记录的数量和时刻就是还原被触发的铁证；
-            // 若日志里一条都没有却仍然"窗口消失"，说明窗口是被本类判定之外的
-            // 途径收走的，需要重新审视 IsIconic / IsWindowVisible 这对判据。
-            DesktopEmbedService.LogRestoreEvent(hwnd, "before-restrip");
-
-            // SW_RESTORE 重建非客户区时会把最小化样式写回来，这里再摘一次压住它。
-            DesktopEmbedService.RemoveCaptionButtons(hwnd);
-
-            // 还原指令发出去了，但「显示桌面」可能还在持续施压，窗口此刻未必真的可见。
-            // 复查一次，没落地就立刻原 tick 重试 —— 否则要等 200ms 后的下一轮 tick，
-            // 用户感知就是"窗口消失了一会儿才回来"。
-            for (var retry = 0; retry < RestoreRetryPerTick; retry++)
-            {
-                if (!DesktopEmbedService.IsHiddenOrMinimized(hwnd))
-                {
-                    break;
-                }
-
-                DesktopEmbedService.RestoreIfMinimized(hwnd);
-                DesktopEmbedService.RemoveCaptionButtons(hwnd);
-            }
-        }
-
-        if (!_config.EmbedDesktop)
-        {
-            // 关掉嵌入时必须撤掉「禁止激活」：否则窗口会既沉在其他窗口之下、又点不动。
-            _textEntryActive = false;
-            DesktopEmbedService.SetNoActivateStyle(hwnd, false);
-            return;
-        }
-
-        // 正在行内输入：保持窗口可激活，别把 WS_EX_NOACTIVATE 写回去，否则字打不进去。
+        // 正在行内输入：保持 WS_EX_NOACTIVATE 摘除，让键盘消息能送进来；
+        // 顶层仍是桌面宿主，不会置顶。
         if (ShouldHoldTextEntry(hwnd))
         {
             return;
         }
 
         _textEntryActive = false;
-        DesktopEmbedService.EnsureEmbedded(hwnd);
+        DesktopEmbedService.SetNoActivateStyle(hwnd, true);
     }
+
+    private int _lastDesktopGeneration;
 
     // ===== 嵌入桌面下的文本输入（放开激活 + 轮询自愈）=====
 
     /// <summary>
-    /// 开始行内输入：临时放开窗口激活，让刚弹出的输入框真的能收到键盘。
+    /// 开始行内输入：临时摘掉 <c>WS_EX_NOACTIVATE</c> 并把键盘焦点交给桌面层子窗口。
     ///
-    /// 嵌入桌面给窗口加了 WS_EX_NOACTIVATE（系统层面禁止激活）：鼠标点击照常生效、键盘消息
-    /// 却永远送不进来 —— 表现就是"加号点得动、输入框弹出来了却打不了字"。这里把该样式临时
-    /// 去掉，并给自己两段时限：宽限期内无条件保持（保证第一时间能打字），之后交给
-    /// <see cref="ShouldHoldTextEntry"/> 按"还在编辑吗"逐 tick 判断，最长不超过
-    /// <see cref="TextEntryMaxDuration"/> 一定恢复沉底。
-    ///
-    /// 刻意不在这里停看门狗：释放逻辑全部由看门狗轮询负责，任何一次回调漏掉都会在 200ms 内
-    /// 自愈 —— v3.3.0 就是把恢复挂在提交 / 取消 / 失焦事件上，漏一次就把窗口永久留成了
-    /// "普通窗口"（用户看到的是内嵌失效、标题栏按钮全回来了）。
+    /// <para><b>绝不调用 Activate / SetForegroundWindow / RequestForeground</b> —— 那是旧方案
+    /// "点一下就置顶、浮到别的窗口之上"的根因。窗口是桌面宿主的 WS_CHILD，
+    /// 焦点落在它身上不会抬升顶层宿主的 Z 序，所以打字和"始终在桌面层"可以同时成立。</para>
     /// </summary>
     private void BeginTextEntry()
     {
-        if (!OperatingSystem.IsWindows() || !_config.EmbedDesktop)
+        if (!OperatingSystem.IsWindows())
         {
             return;
         }
@@ -903,9 +807,7 @@ public partial class MainWindow : Window
             _textEntryGraceUntilUtc = now.Add(TextEntryGrace);
             _textEntryDeadlineUtc = now.Add(TextEntryMaxDuration);
 
-            DesktopEmbedService.SetNoActivateStyle(hwnd, false);
-            Activate();
-            DesktopEmbedService.RequestForeground(hwnd);
+            DesktopLayer.FocusForInput(hwnd);
         }
         catch (Exception ex)
         {
@@ -915,8 +817,8 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 是否还要继续压住"沉在桌面"的状态（true = 正在编辑，先别把激活禁令写回去）。
-    /// 纯轮询、无事件依赖：条件一旦不成立，下一 tick（200ms）立刻恢复嵌入。
+    /// 是否还要继续维持"允许输入"状态（true = 正在编辑，先别把 WS_EX_NOACTIVATE 写回去）。
+    /// 纯轮询、无事件依赖：条件一旦不成立，下一 tick（1s）内恢复静息态。
     /// </summary>
     private bool ShouldHoldTextEntry(IntPtr hwnd)
     {
@@ -931,16 +833,13 @@ public partial class MainWindow : Window
             return false;
         }
 
-        // 宽限期内不看外部状态：刚点开输入框时激活还没落地，这里必须稳住。
+        // 宽限期内不看外部状态：刚点开输入框时焦点还没落地，这里必须稳住。
         if (now < _textEntryGraceUntilUtc)
         {
             return true;
         }
 
-        // 窗口已不在前台（用户切走了 / 点了别的应用）就不再需要键盘焦点。
-        return IsActive
-            && DesktopEmbedService.IsForegroundWindow(hwnd)
-            && AnyInlineEditorFocused();
+        return AnyInlineEditorFocused();
     }
 
     /// <summary>可视树里是否还有行内输入框拿着键盘焦点（提交 / 取消后它们会隐藏并失焦）。</summary>
@@ -972,7 +871,7 @@ public partial class MainWindow : Window
             Show();
         }
 
-        Activate();
+        // 桌面层窗口不抢前台、不激活；按 Win+D 或点桌面就能看到。
     }
 
     /// <summary>
@@ -996,7 +895,7 @@ public partial class MainWindow : Window
 
     // ===== 设置窗口 =====
 
-    private async void OpenSettings()
+    private void OpenSettings()
     {
         if (_viewModel is null)
         {
@@ -1012,7 +911,6 @@ public partial class MainWindow : Window
             _configStore,
             () => $"http://localhost:{_config.ApiPort}",
             _backupService,
-            () => $"http://localhost:{_config.McpPort}/mcp",
             _holidayService,
             _reportService)
         {
@@ -1022,7 +920,6 @@ public partial class MainWindow : Window
                 _ = SaveAsync();
                 return n;
             },
-            MindMapSyncRequested = SyncMindMapNowAsync,
             TasksImported = () =>
             {
                 _viewModel?.RebuildCalendar();
@@ -1044,15 +941,8 @@ public partial class MainWindow : Window
             }
         };
 
-        // 嵌入桌面模式下主窗体置底且不激活，设置框用非模态显示，避免被一起压底/无法激活。
-        if (_config.EmbedDesktop)
-        {
-            dialog.Show();
-        }
-        else
-        {
-            await dialog.ShowDialog(this);
-        }
+        // 主窗体永远在桌面层，设置框作为独立浮窗显示，避免被一起压到桌面层内。
+        dialog.Show();
     }
 
     /// <summary>
@@ -1061,14 +951,14 @@ public partial class MainWindow : Window
     /// 设置面板在「嵌入桌面」模式下是非模态浮窗、且会盖在置底的主窗体之上；
     /// 从设置面板里点「检查更新」时，若把结果窗挂到主窗体名下，
     /// 窗口层级就落在设置面板**下面**——用户只看到设置面板，结果窗被挡得点不到。
-    /// （下载进度窗自带 Topmost 不受影响，但结果窗/询问窗是模态，必须换属主。）
+    /// （结果窗/询问窗是带属主的模态窗，无需置顶即可正常显示。）
     /// </summary>
     private Window ResolveDialogOwner() =>
         _settingsWindow is { IsVisible: true } settings ? settings : this;
 
     private void OnConfigApplied(AppConfig config)
     {
-        // 端口/开关可能变了：重启后台服务；嵌入/锁定按新配置尽力重应用（完全切换嵌入态需重启）。
+        // 端口/开关可能变了：重启后台服务；锁定按新配置立即生效。
         RestartServices();
 
         if (OperatingSystem.IsWindows())
@@ -1080,21 +970,8 @@ public partial class MainWindow : Window
         UpdateLockButton();
         UpdateAiButton();
 
+        // 重新确认桌面层（只支持桌面层，没有置顶/置底切换）。
         ApplyDesktopEmbed();
-
-        // 看门狗轮询频率统一 200ms（「显示桌面」路径前台事件不可靠，必须靠轮询保体感，
-        // 见 StartChromeWatchdog 注释）。运行中切换嵌入开关不改变它。
-        if (OperatingSystem.IsWindows() && _embedWatchdog is not null)
-        {
-            _embedWatchdog.Interval = TimeSpan.FromMilliseconds(200);
-        }
-
-        // 关掉嵌入：窗口还压在最底层，得把它捞回前台，否则用户会以为"设置没生效"。
-        // （禁止激活的样式已经在 ApplyDesktopEmbed 里撤掉了，这里能真的激活起来。）
-        if (OperatingSystem.IsWindows() && !config.EmbedDesktop)
-        {
-            Activate();
-        }
     }
 
     private void RestartServices()
@@ -1289,7 +1166,6 @@ public partial class MainWindow : Window
         TryStart(StartReminderService, "Reminder");
         TryStart(StartBackupService, "Backup");
         TryStart(StartReportService, "Report");
-        TryStart(StartMindMapSyncService, "MindMapSync");
         TryStart(StartUpdateService, "Update");
     }
 
@@ -1333,9 +1209,7 @@ public partial class MainWindow : Window
             _viewModel.Data,
             _syncRoot,
             _config.ApiToken,
-            OnDataChangedFromApi,
-            NotifyReviewDeletion,
-            OnReviewTaskStatusChanged);
+            OnDataChangedFromApi);
         if (!_apiServer.Start(_config.ApiPort))
         {
             // 端口被占用 / 前缀注册失败时 Start 返回 false：必须让用户知道，否则以为 API 开着其实没开。
@@ -1354,9 +1228,7 @@ public partial class MainWindow : Window
             _viewModel.Data,
             _syncRoot,
             OnDataChangedFromApi,
-            _config.ApiToken,
-            NotifyReviewDeletion,
-            OnReviewTaskStatusChanged,
+            string.IsNullOrWhiteSpace(_config.McpToken) ? _config.ApiToken : _config.McpToken,
             () => _config,
             CreateHostActions());
         if (!_mcpServer.Start(_config.McpPort))
@@ -1374,7 +1246,36 @@ public partial class MainWindow : Window
     {
         SendReportAsync = () => _reportService!.RunOnceAsync(),
         PreviewReport = () => _reportService!.Preview(),
-        RunBackupAsync = async () => McpHostActions.DescribeBackup(await _backupService!.RunBackupAsync())
+        RunBackupAsync = async () => McpHostActions.DescribeBackup(await _backupService!.RunBackupAsync()),
+        SaveConfigAsync = async () =>
+        {
+            await _configStore.SaveAsync(_config);
+            // 配置可能由 AI / MCP 修改（如锁定窗口）：切回 UI 线程同步窗口状态与按钮
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    CanResize = !_config.LockWindow;
+                }
+
+                UpdateLockButton();
+            });
+        },
+        ListWebDavBackupsAsync = () => _backupService!.ListWebDavBackupsAsync(),
+        ImportWebDavBackupAsync = async (name, replaceExisting) =>
+        {
+            var entries = await _backupService!.ListWebDavBackupsAsync();
+            var entry = entries.FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase))
+                        ?? throw new InvalidOperationException($"远端没有找到备份：{name}。可先调用 list_webdav_backups 查看可用备份。");
+            var count = await _backupService.ImportWebDavBackupAsync(entry, replaceExisting);
+            OnDataChangedFromApi();
+            return count;
+        },
+        RefreshHolidaysAsync = async () =>
+        {
+            await RefreshHolidaysAsync();
+            return "节假日数据已刷新并应用到日历。";
+        }
     };
 
     private void StartReminderService()
@@ -1409,35 +1310,6 @@ public partial class MainWindow : Window
         _reportService = new ReportService(_viewModel.Data, _syncRoot, () => _config);
         // WPF 版在此订阅 ReportSent 弹 Toast「报告已推送」；Avalonia 宿主暂无 Toast 设施，先不订阅。
     }
-
-    private void StartMindMapSyncService()
-    {
-        if (_viewModel is null || _mindMapSyncService is not null)
-        {
-            return;
-        }
-
-        _mindMapSyncService = new MindMapReviewSyncService(_viewModel.Data, _syncRoot, () => _config, OnDataChangedFromApi);
-    }
-
-    /// <summary>
-    /// 设置窗口「立即同步」入口：优先用面板里当前填写的地址 / Token（不必先保存、
-    /// 也不受「启用同步」开关限制 —— 这是用户的显式动作），返回给面板展示的结果文本。
-    /// </summary>
-    internal async System.Threading.Tasks.Task<string> SyncMindMapNowAsync(string? baseUrl, string? token)
-    {
-        if (_mindMapSyncService is null)
-        {
-            TryStart(StartMindMapSyncService, "MindMapSync");
-        }
-
-        return _mindMapSyncService is null
-            ? "同步服务不可用"
-            : await _mindMapSyncService.SyncNowAsync(baseUrl, token);
-    }
-
-    /// <summary>其它入口（托盘菜单等）：用已保存的配置同步一次。</summary>
-    internal System.Threading.Tasks.Task<string> SyncMindMapNowAsync() => SyncMindMapNowAsync(null, null);
 
     // ===== 版本更新 =====
 
@@ -1670,9 +1542,6 @@ public partial class MainWindow : Window
             SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             CanResize = false,
-            // 这条询问可能是启动后自动弹的（用户没点任何东西）：必须浮在最上面，
-            // 否则「嵌入桌面」把主窗口压到最底层时，用户根本看不到这个框。
-            Topmost = true,
             Content = new StackPanel
             {
                 Margin = new Thickness(16),
@@ -1723,8 +1592,6 @@ public partial class MainWindow : Window
             SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             CanResize = false,
-            // 同 ConfirmAsync：设置面板会压在置底的主窗体上，不置顶就会被挡住点不到
-            Topmost = true,
             Content = new StackPanel
             {
                 Margin = new Thickness(16),
@@ -1753,107 +1620,6 @@ public partial class MainWindow : Window
         {
             _modalDialogOpen = false;
         }
-    }
-
-    /// <summary>
-    /// 复习任务在日历里被勾选 / 取消后，立刻把状态与「状态最后变更时间」推给 my-mindmap agent
-    /// （对端按时间戳仲裁，谁新听谁的）。对端的定时轮询是每小时一次，只靠它的话状态变化要等很久；
-    /// 这里主动推一次。非复习任务 / 未开启同步 / 没填 Token 都直接跳过，失败也不影响日历本机操作。
-    /// </summary>
-    private async System.Threading.Tasks.Task PushCompletionToMindMapAsync(CalendarTask task)
-    {
-        if (!_config.SyncMyMindMapEnabled || string.IsNullOrWhiteSpace(_config.MyMindMapToken))
-        {
-            return;
-        }
-
-        if (!task.IsReviewTask)
-        {
-            return;
-        }
-
-        try
-        {
-            if (_mindMapSyncService is null)
-            {
-                TryStart(StartMindMapSyncService, "MindMapSync");
-            }
-
-            if (_mindMapSyncService is not null)
-            {
-                await _mindMapSyncService.PushStatusAsync(_config.MyMindMapToken, task);
-            }
-        }
-        catch (Exception ex)
-        {
-            // 静默：对端未启动 / Token 失效时不影响日历本机操作，下一次定时同步会再对齐
-            AppLog.Error(ex, "MainWindow.PushCompletionToMindMap");
-        }
-    }
-    /// <summary>
-    /// 复习任务被删除：通知 my-mindmap agent 一起删掉对应的复习周期。
-    ///
-    /// 界面右键删除走 <see cref="MainViewModel.ReviewTaskDeleted"/>，HTTP API 与 MCP 走构造时注入的
-    /// 回调 —— 三条入口都不能漏，否则下一次同步会按对端复习计划把它重新建回来，
-    /// 用户看到的就是"删了又回来"。未开启同步 / 没填 Token 时由服务内部直接跳过。
-    /// 推送要走网络，这里绝不能占着调用线程（可能是 HttpListener 后台线程），丢给线程池。
-    /// </summary>
-    /// <summary>
-    /// 复习任务的完成状态变了（单条勾选、批量「标记完成 / 还原未完成」、HTTP API、MCP 都会走到这里的
-    /// 前两类；后两类由服务构造时注入的回调直接点名本方法）：立刻把新状态与「状态最后变更时间」
-    /// 推给 my-mindmap agent。推送要走网络，绝不能占着调用线程（可能是 HttpListener 后台线程）。
-    /// </summary>
-    private void OnReviewTaskStatusChanged(CalendarTask task)
-    {
-        if (!task.IsReviewTask)
-        {
-            return;
-        }
-
-        _ = System.Threading.Tasks.Task.Run(async () =>
-        {
-            try
-            {
-                // 未开启同步 / 没填 Token 时方法内部直接返回，失败也不影响日历本机操作
-                await PushCompletionToMindMapAsync(task);
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error(ex, "MainWindow.OnReviewTaskStatusChanged");
-            }
-        });
-    }
-
-    private void NotifyReviewDeletion(CalendarTask task)
-    {
-        if (!task.IsReviewTask)
-        {
-            return;
-        }
-
-        if (_mindMapSyncService is null)
-        {
-            TryStart(StartMindMapSyncService, "MindMapSync");
-        }
-
-        var service = _mindMapSyncService;
-        if (service is null)
-        {
-            return;
-        }
-
-        _ = System.Threading.Tasks.Task.Run(async () =>
-        {
-            try
-            {
-                await service.RegisterReviewDeletionAsync(task);
-            }
-            catch (Exception ex)
-            {
-                // 尽力而为：失败只影响对端清理，本机删除照旧
-                AppLog.Error(ex, "MainWindow.NotifyReviewDeletion");
-            }
-        });
     }
 
     private void OnDataChangedFromApi()
@@ -1901,8 +1667,6 @@ public partial class MainWindow : Window
 
     private void DisposeServices()
     {
-        _gcTrimTimer?.Dispose();
-        _gcTrimTimer = null;
         _aiDismissHook.Dispose();
 
         // 逐个兜底释放：任一服务 Dispose 抛异常都不能影响其余资源清理。
@@ -1916,8 +1680,6 @@ public partial class MainWindow : Window
         _backupService = null;
         TryDispose(() => _reportService?.Dispose(), "Report");
         _reportService = null;
-        TryDispose(() => _mindMapSyncService?.Dispose(), "MindMapSync");
-        _mindMapSyncService = null;
         TryDispose(() => _updateService?.Dispose(), "Update");
         _updateService = null;
     }
@@ -1937,10 +1699,6 @@ public partial class MainWindow : Window
     // ===== 视图切换 =====
 
     private void Today_Click(object? sender, RoutedEventArgs e) => _viewModel?.GoToday();
-    private void MonthView_Click(object? sender, RoutedEventArgs e) => SwitchView(CalendarViewMode.Month);
-    private void WeekView_Click(object? sender, RoutedEventArgs e) => SwitchView(CalendarViewMode.Week);
-    private void YearView_Click(object? sender, RoutedEventArgs e) => SwitchView(CalendarViewMode.Year);
-    private void TaskView_Click(object? sender, RoutedEventArgs e) => SwitchView(CalendarViewMode.Tasks);
     private void Settings_Click(object? sender, RoutedEventArgs e) => OpenSettings();
 
     /// <summary>点击 AI 按钮：切换右上角迷你对话覆盖层的显示状态。</summary>
@@ -2069,40 +1827,6 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>
-    /// 视图下拉打开前：把当前所在视图的那一项加粗，菜单里不用再靠勾选标记也能看出当前选择。
-    /// </summary>
-    private void ViewMenu_Opening(object? sender, EventArgs e)
-    {
-        if (_viewModel is null)
-        {
-            return;
-        }
-
-        // 窄屏时实际显示的是任务面板，所以高亮也要落在「任务视图」上。
-        UpdateViewMenuSelection(_viewModel.IsNarrowTaskOnly
-            ? CalendarViewMode.Tasks
-            : _viewModel.Settings.ViewMode);
-    }
-
-    /// <summary>
-    /// 把视图下拉里的当前项加粗高亮。抽出来是因为窄屏切换也要刷它 ——
-    /// 只在菜单弹出时更新的话，用户缩窗口后一打开菜单会看到"没有任何一项被选中"。
-    /// </summary>
-    private void UpdateViewMenuSelection(CalendarViewMode mode)
-    {
-        if (ViewMonthItem is null || ViewWeekItem is null
-            || ViewYearItem is null || ViewTaskItem is null)
-        {
-            return;
-        }
-
-        ViewMonthItem.FontWeight = mode == CalendarViewMode.Month ? FontWeight.Bold : FontWeight.Normal;
-        ViewWeekItem.FontWeight = mode == CalendarViewMode.Week ? FontWeight.Bold : FontWeight.Normal;
-        ViewYearItem.FontWeight = mode == CalendarViewMode.Year ? FontWeight.Bold : FontWeight.Normal;
-        ViewTaskItem.FontWeight = mode == CalendarViewMode.Tasks ? FontWeight.Bold : FontWeight.Normal;
-    }
-
     // ===== 顶栏「锁定位置」快捷开关（与设置里的「锁定位置，禁止拖动或缩放」是同一项）=====
 
     /// <summary>
@@ -2156,64 +1880,6 @@ public partial class MainWindow : Window
     private bool _applyingSettings;
     private bool _applyingBounds;
 
-    private void SwitchView(CalendarViewMode mode)
-    {
-        if (_viewModel is null)
-        {
-            return;
-        }
-
-        SaveCurrentViewBounds();
-        _viewModel.SetViewMode(mode);
-        ApplyWindowBounds(GetBoundsForView(mode));
-        SaveCurrentViewBounds();
-        PlayContentFadeIn();
-
-        // 切到周视图时把左栏滚回开头：默认展示的必须是「最近 7 天」，
-        // 而不是上次翻到几周之后的残留位置。
-        if (mode == CalendarViewMode.Week)
-        {
-            Dispatcher.UIThread.Post(
-                () =>
-                {
-                    UpdateWeekCellSize();
-                    if (WeekScrollViewer is not null)
-                    {
-                        // 走带闸门的版本：切视图后的这次归位同样不该触发尾部追加。
-                        ApplyWeekOffset(0);
-                    }
-                },
-                DispatcherPriority.Loaded);
-        }
-        else if (mode == CalendarViewMode.Year)
-        {
-            // 切到年视图时月卡才第一次真正布局；Loaded 优先级等布局完成后
-            // 再按实际列宽回填日期字号（初始是默认值 11，小窗口下会偏大裁字）。
-            Dispatcher.UIThread.Post(UpdateYearFontScale, DispatcherPriority.Loaded);
-        }
-    }
-
-    /// <summary>
-    /// 视图切换后对当前可见的主内容做一次 0.62 → 1 的快速淡入，
-    /// 让日历格子 / 任务面板的硬切变得柔和；宿主上挂了 DoubleTransition，这里只改值。
-    /// </summary>
-    private void PlayContentFadeIn()
-    {
-        var narrow = Bounds.Width > 0 && Bounds.Width <= NarrowLayoutThreshold
-                     && _viewModel?.Settings.ViewMode != CalendarViewMode.Week;
-        var host = narrow ? (InputElement?)NarrowTaskOnlyView : NormalViewHost;
-        if (host is null)
-        {
-            return;
-        }
-
-        host.Opacity = 0.62;
-        // 先让低透明度落一帧，再在下一布局周期恢复，过渡才会真正跑起来
-        Dispatcher.UIThread.Post(
-            () => host.Opacity = 1,
-            DispatcherPriority.Background);
-    }
-
     /// <summary>数据就位后：把工具栏控件、背景、窗口尺寸同步到当前设置。</summary>
     private void ApplySettingsToWindow()
     {
@@ -2236,10 +1902,23 @@ public partial class MainWindow : Window
 
         ApplyBackground();
         // 启动路径：连上次存下的位置一起恢复（不是 GetBoundsForView —— 那个位置不动）。
-        ApplyWindowBounds(GetStartupBounds(s.ViewMode));
+        // 构造函数阶段平台可能还没就绪（拿不到 Screens）：失败时留给 OnOpened 再补。
+        try
+        {
+            ApplyWindowBounds(GetStartupBounds());
+            _startupBoundsApplied = true;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error(ex, "MainWindow.ApplySettingsToWindow.Bounds");
+        }
+
         UpdateLockButton();
         UpdateAiButton();
     }
+
+    /// <summary>启动时的窗口记忆是否已成功应用（构造函数里可能因平台未就绪而推迟到 OnOpened）。</summary>
+    private bool _startupBoundsApplied;
 
     /// <summary>AI 顶栏按钮只在「启用 AI 助手」时显示；关闭时同时收起可能还开着的对话面板。</summary>
     private void UpdateAiButton()
@@ -2410,7 +2089,9 @@ public partial class MainWindow : Window
         // ⚠️ 这里**不再对 alpha 做逐模式截断**。老版本写着 Math.Min(alpha, 210) / Math.Min(alpha, 150)，
         // 于是透明度滑杆拉到头也只有 82% 甚至 58%，用户反馈"透明度的强度不高"—— 是代码里限死的。
         // 现在滑杆 1:1 映射到 alpha，强度完全由用户决定。
-        Shell.Background = ToBrush(ThemeCatalog.Build(mode, _viewModel.Settings.Opacity).Shell);
+        var paper = ToBrush(ThemeCatalog.Build(mode, _viewModel.Settings.Opacity).Shell);
+        SetBrush("ShellPaperBrush", paper);
+        Shell.Background = paper;
     }
 
     /// <summary>当前主题。透明度滑杆那一类"只重上色、不换主题"的路径用它取模式。</summary>
@@ -2442,7 +2123,9 @@ public partial class MainWindow : Window
         // 「无背景」的整个诉求就是**整窗透明、透出桌面**，而亚克力是 DWM 铺在整块窗口矩形上的材质，
         // 正好相反 —— Win10 上会看到一层白雾，用户反馈的「无背景的主题界面还是白色的」就是这么来的。
         // 所以这个模式下不请求亚克力，回到逐像素透明（圆角由外壳自己表达，不需要 SetWindowRgn 裁剪）。
-        var useAcrylic = WindowBackdropService.ShouldUseAcrylic && !ThemeCatalog.IsTransparent(mode);
+        // 与捉羊便签一致：始终逐像素透明，不用亚克力（亚克力会填满 10px 透明边并把阴影糊掉），
+        // 也不需要 SetWindowRgn 裁剪窗口外形 —— 圆角与纸片阴影完全由 Shell 自己表达。
+        const bool useAcrylic = false;
         if (_acrylicBackdrop == useAcrylic)
         {
             return;
@@ -2549,7 +2232,6 @@ public partial class MainWindow : Window
         SetBrush("TaskBorderBrush", ToBrush(c.TaskBorder));
         SetBrush("DayCellBackgroundBrush", ToBrush(c.DayCell));
         SetBrush("DayCellOutMonthBackgroundBrush", ToBrush(c.DayCellOutMonth));
-        SetBrush("YearMonthBackgroundBrush", ToBrush(c.YearMonth));
         SetBrush("TodayCellBackgroundBrush", ToBrush(c.TodayCell));
         SetBrush("TodayCellBorderBrush", ToBrush(c.TodayCellBorder));
         SetBrush("SelectedCellBackgroundBrush", ToBrush(c.SelectedCell));
@@ -2569,40 +2251,18 @@ public partial class MainWindow : Window
         SetBrush("HolidayWorkTextBrush", ToBrush(c.HolidayWorkText));
         SetBrush("WeekDoneCheckBrush", ToBrush(c.DoneCheck));
         SetBrush("WindowEdgeBrush", ToBrush(c.WindowEdge));
+        SetBrush("ToolbarBackgroundBrush", ToBrush(c.ToolbarBackground));
         SetBrush("ToolbarControlBackgroundBrush", ToBrush(c.ToolbarBackground));
         SetBrush("ToolbarControlBorderBrush", ToBrush(c.ToolbarBorder));
         SetBrush("ToolbarControlHoverBrush", ToBrush(c.ToolbarHover));
         SetBrush("ToolbarControlPressedBrush", ToBrush(c.ToolbarPressed));
         SetBrush("RecurringBadgeBrush", ToBrush(c.RecurringBadge));
-
-        ApplyTextureLayer(c.TextureOpacity);
+        SetBrush("ShellPaperBrush", ToBrush(c.Shell));
     }
 
-    /// <summary>
-    /// 纹理图案是**常量**，全进程只生成一次 —— 换肤/拖透明度滑杆都只是改这个画刷的 Opacity，
-    /// 不重建位图（拖滑杆时每帧重建一张 bitmap 会把拖拽拖卡）。
-    /// </summary>
-    private static IBrush? _paperTextureBrush;
-
-    /// <summary>
-    /// 按主题的纹理浓度铺/收纹理层。<paramref name="textureOpacity"/> 已经在
-    /// <see cref="ThemeCatalog.Build"/> 里乘过用户透明度了，这里直接用。
-    /// </summary>
+    /// <summary>Notes 六套主题没有纹理层，保留空实现以兼容旧调用点。</summary>
     private void ApplyTextureLayer(double textureOpacity)
     {
-        if (textureOpacity <= 0)
-        {
-            // 非纹理主题：整层关掉 —— 不是设成全透明，而是既不画也不参与布局，
-            // 免得给绝大多数主题白添一层全屏元素。
-            TextureLayer.IsVisible = false;
-            TextureLayer.Fill = null;
-            return;
-        }
-
-        _paperTextureBrush ??= BuildPaperTextureBrush();
-        TextureLayer.Fill = _paperTextureBrush;
-        TextureLayer.Opacity = Math.Clamp(textureOpacity, 0, 1);
-        TextureLayer.IsVisible = true;
     }
 
     private static IBrush BuildPaperTextureBrush()
@@ -2650,57 +2310,23 @@ public partial class MainWindow : Window
     private static IBrush ToBrush(RgbaColor c)
         => c.A == 0 ? Brushes.Transparent : new SolidColorBrush(Color.FromArgb(c.A, c.R, c.G, c.B));
 
-    /// <summary>
-    /// 周视图窗口的高度下限。
-    ///
-    /// 周视图是竖排的：顶部 7 个日期格子 + 下方任务面板。窗口太矮的话面板只剩一条缝，
-    /// 看起来就像"任务面板没了"。所以切到周视图时给个下限，装不下就自动长高 ——
-    /// 用户之后照旧可以拖右下角随便改，改完会被记下来。
-    /// </summary>
-    private const double WeekMinHeight = 500;
-
-    /// <summary>切视图时使用的默认窗口尺寸（宽 × 高）。取值偏保守，小屏上也放得下。</summary>
+    /// <summary>月视图默认窗口尺寸（宽 × 高）。</summary>
     private const double DefaultWindowWidth = 900;
     private const double DefaultWindowHeight = 620;
 
-    /// <summary>
-    /// 视图切换时用的边界：**位置保持不变、只换尺寸**。
-    ///
-    /// 切视图时统一回到「该视图的默认尺寸」，不再沿用上次自己拖出来的尺寸：
-    /// 记忆的尺寸可能已经小到放不下这个视图（周视图本身就能拖得很窄，最容易中招），
-    /// 切过去会显示不全、甚至被窄窗规则强制成任务面板，表现就是"点了没反应"。
-    /// 位置保持不动、只换尺寸，免得窗口在屏幕上乱跳。
-    /// </summary>
-    private WindowBounds GetBoundsForView(CalendarViewMode mode)
+    /// <summary>默认边界：位置保持不变、只取月视图的默认尺寸。</summary>
+    private WindowBounds GetBoundsForView() =>
+        new(Position.X, Position.Y, DefaultWindowWidth, DefaultWindowHeight);
+
+    /// <summary>「启动恢复」用的边界：把上次退出时存下的位置 + 尺寸整套取回来。</summary>
+    private WindowBounds GetStartupBounds()
     {
         if (_viewModel is null)
         {
             return new WindowBounds(Position.X, Position.Y, Width, Height);
         }
 
-        var height = mode == CalendarViewMode.Week ? WeekMinHeight : DefaultWindowHeight;
-
-        return new WindowBounds(Position.X, Position.Y, DefaultWindowWidth, height);
-    }
-
-    /// <summary>
-    /// 「启动恢复」用的边界：把上次退出时存下的**位置 + 尺寸**整套取回来。
-    ///
-    /// 与 <see cref="GetBoundsForView"/>（切视图用，位置不动）的区别就在这里 ——
-    /// 启动时必须连位置一起恢复，否则每次开机都回到默认坐标，用户反馈的
-    /// 「重启后记不住之前所在的位置」就是这么来的。
-    ///
-    /// 取值规则本身在 <see cref="WindowBoundsResolver.ForStartup"/>（与 WPF 宿主共用、有单测覆盖），
-    /// 这里只负责提供"兜底边界"：当前位置 + 该视图的默认尺寸。
-    /// </summary>
-    private WindowBounds GetStartupBounds(CalendarViewMode mode)
-    {
-        if (_viewModel is null)
-        {
-            return new WindowBounds(Position.X, Position.Y, Width, Height);
-        }
-
-        return WindowBoundsResolver.ForStartup(_viewModel.Settings, mode, GetBoundsForView(mode));
+        return WindowBoundsResolver.ForStartup(_viewModel.Settings, CalendarViewMode.Month, GetBoundsForView());
     }
 
     private void Window_SizeChanged(object? sender, SizeChangedEventArgs e)
@@ -2708,10 +2334,10 @@ public partial class MainWindow : Window
         // ===== 最小尺寸硬夹取 =====
         //
         // Avalonia 的 Window.MinWidth / MinHeight 对本窗口无效：窗口是 WindowDecorations=None
-        // 的无边框窗体，缩放走的是我们自己的 BeginResizeDrag(edge, e)，那是个原生拖拽，
-        // 只认 Win32 的 WM_GETMINMAXINFO 边界，根本不会去读 MinWidth 属性 ——
+        // 的无边框窗体，缩放走的是我们自己按屏幕坐标直接改 Width / Height，
+        // 并且 Win32 的 WM_GETMINMAXINFO 边界也不读 MinWidth 属性 ——
         // 用户看到的就是"说好的最小宽度没生效，还能一直缩小"。
-        // 原生拖拽没法拦截，只能在尺寸真变了之后立刻夹回来（同步赋值，不会闪）。
+        // 这里在尺寸真变了之后立刻夹回来（同步赋值，不会闪）。
         var clampedW = Math.Max(MinWindowWidth, e.NewSize.Width);
         var clampedH = Math.Max(MinWindowHeight, e.NewSize.Height);
         if (clampedW > e.NewSize.Width + 0.5)
@@ -2747,12 +2373,10 @@ public partial class MainWindow : Window
     /// 顶栏 + 主体的自适应版式，按窗口宽度分三档降级：
     ///
     /// <list type="number">
-    ///   <item>宽度够：单行展示，日期信息 + 背景/透明度 + 今天/视图/设置/锁定 全在。</item>
-    ///   <item>放不下：先收起「背景 + 透明度」这组装饰设置（空间不足时它最先让位），
-    ///         保证「今天 / 视图 / 设置」永远压在设置项上 —— 这是用户报的遮挡问题的正面修法。</item>
+    ///   <item>宽度够：单行展示，日期信息 + 主题/透明度 + 顶栏动作区 全在。</item>
+    ///   <item>放不下：先收起「主题 + 透明度」这组装饰设置（空间不足时它最先让位）。</item>
     ///   <item>还是放不下（&lt;= <see cref="TopBarWrapThreshold"/>）：换行。
-    ///         第一行只留日期信息，第二行整组放「今天 / 视图 / 设置 / 锁定」——
-    ///         用户明确要的就是「今天 + 周视图设置换到第二行」这个行为。</item>
+    ///         第一行只留日期信息，第二行整组放顶栏动作区。</item>
     /// </list>
     ///
     /// 换行档是最后一档 —— 再窄就没有可牺牲的东西了，所以窗口本身有硬下限
@@ -2809,12 +2433,8 @@ public partial class MainWindow : Window
 
         var width = Bounds.Width;
 
-        // 窄窗退化为「只留任务面板」—— 但周视图除外：
-        // 周视图本身就是「左列日期格子 + 右侧任务面板」的窄布局，窄窗下依然可用。
-        // 若把它也强制成任务面板，用户在窄窗里点「周视图」就会像"没反应"
-        //（切换其实生效了，只是立刻被这条规则盖回任务面板）。
-        var narrowView = width > 0 && width <= NarrowLayoutThreshold
-                         && _viewModel?.Settings.ViewMode != CalendarViewMode.Week;
+        // 窄窗退化为「只留今日任务面板」（月视图的窄窗自适应，不是独立视图）。
+        var narrowView = width > 0 && width <= NarrowLayoutThreshold;
 
         // ===== 用「实际测量」而不是「拍脑袋常量」来决定档位 =====
         //
@@ -2914,192 +2534,15 @@ public partial class MainWindow : Window
         // 顶栏常驻按钮（含视图下拉、设置、锁定）在任何宽度都保留 —— 窄屏下它们更是唯一入口，
         // 由上面的密度档缩字号来容纳，不再隐藏。
 
-        // ===== 周视图：正方形格子的边长 =====
-        // 用户要的是「7 个格子刚好铺满当前界面高度」，所以边长 = 左栏可用高度 ÷ 7，
-        // 再夹到合理区间。左栏宽度与格子宽高绑同一个值，三边相等 → 正方形。
-        UpdateWeekCellSize();
-
-        // ===== 年视图：日期数字字号随月卡实际列宽缩放 =====
-        UpdateYearFontScale();
 
         NormalViewHost.IsVisible = !narrowView;
         NarrowTaskOnlyView.IsVisible = narrowView;
 
-        // 窄屏下主体被换成任务面板，顶栏下拉的标签也要跟着改口，
-        // 否则会出现「画面是任务列表、按钮却写着周视图」这种自相矛盾的状态。
         if (_viewModel is not null && _viewModel.IsNarrowTaskOnly != narrowView)
         {
             _viewModel.IsNarrowTaskOnly = narrowView;
-
-            // 窄屏时下拉项要跟着高亮「任务视图」，否则一打开菜单发现没有任何一项被选中。
-            if (narrowView)
-            {
-                UpdateViewMenuSelection(CalendarViewMode.Tasks);
-            }
-            else
-            {
-                UpdateViewMenuSelection(_viewModel.Settings.ViewMode);
-            }
         }
     }
-
-    /// <summary>
-    /// 计算并回填周视图格子的高度。
-    ///
-    /// 只算高度：宿主按「左栏可用高度 ÷ 7」求出让 7 个格子刚好铺满界面高度的值。
-    /// 宽度不在这里算 —— 它固定为 <see cref="MainViewModel.WeekScrollColumnWidth"/>，
-    /// 窗口缩放时左栏纹丝不动，多出来的空间全部给右侧今日任务面板。
-    ///
-    /// 夹取下限 44（再矮日期和任务都看不清），上限 96（超出这个高度格子会显得空荡，
-    /// 用户已明确反馈"格子左右两侧空白太多"，纵向同理不该无限拉伸）。
-    /// </summary>
-    private void UpdateWeekCellSize()
-    {
-        if (_viewModel is null)
-        {
-            return;
-        }
-
-        var topBarHeight = TopBarBorder?.Bounds.Height ?? 0;
-        var margins = WeekViewVerticalMargin;
-        var bodyHeight = Bounds.Height - topBarHeight - margins;
-        if (bodyHeight <= 0)
-        {
-            // 首帧尺寸还没准备好，先不写，等下一次 SizeChanged。
-            return;
-        }
-
-        // 每个格子自带 4dp 下外边距，7 个格子共 7 份间距也要算进去，否则会溢出一点点。
-        const double rowSpacing = 4.0;
-        const int visibleRows = 7;
-        var rowHeight = (bodyHeight - (rowSpacing * visibleRows)) / visibleRows;
-        _viewModel.WeekScrollCellHeight = Math.Clamp(rowHeight, 44, 96);
-    }
-
-    /// <summary>周视图根 Grid 的上下 Margin 之和（见 MainWindow.axaml，Margin="8"）。</summary>
-    private const double WeekViewVerticalMargin = 16.0;
-
-    /// <summary>
-    /// 按年视图月卡的<b>实际列宽</b>回填日期数字字号。
-    ///
-    /// 年视图一行 3 张月卡、每卡 7 列：窗口缩小时列宽跟着缩小，字号若不同步缩小，
-    /// 两位日期数字会被右侧的节日徽标盖住或直接裁掉（用户实测"缩小之后数字看不清了"）。
-    /// 这里从 YearScrollViewer 的实际宽度反推列宽，除以「基准列宽 40px」（窗口宽度
-    /// 约 945px 时的实测值）得到缩放系数交给 <see cref="MainViewModel.SetYearFontScale"/>，
-    /// 由它夹取与量化（0.62~1.0、步进 0.02），避免拖窗口时产生连续的通知与重排。
-    /// </summary>
-    private void UpdateYearFontScale()
-    {
-        if (_viewModel is null || YearScrollViewer is null)
-        {
-            return;
-        }
-
-        // YearScrollViewer → Margin 8×2 → 三列 UniformGrid；卡片间 Margin 4×2 ×3 列；
-        // 卡片 Padding 6×2 + 边框 1×2；剩下的就是一列的可用宽度。
-        var gridWidth = YearScrollViewer.Bounds.Width - 16 - 12; // 滚动条预留 ~12
-        // 注意：这里必须写 !(x > 0) 而不是 x <= 0 —— 视图刚切换 / 首帧时 Bounds.Width 可能是 NaN，
-        // 而 NaN <= 0 恒为 false，用 <= 判会把它漏过去，一路算成 NaN 的缩放系数，
-        // 最终让年视图整片日期数字不渲染（只剩节日徽标）。
-        if (!(gridWidth > 0))
-        {
-            return;
-        }
-
-        var cardOuter = (gridWidth - 8 * 3) / 3;
-        var columnWidth = (cardOuter - 14) / 7;
-        if (!(columnWidth > 0))
-        {
-            return;
-        }
-
-        _viewModel.SetYearFontScale(columnWidth / 40.0);
-    }
-
-    /// <summary>
-    /// 周视图左栏滚动：滚到接近底部时追加后续日期，让用户能一直往未来翻。
-    ///
-    /// 判据用「距底部不足一屏的 1/3」预加载，避免滚到底才追加导致的位置跳动。
-    /// </summary>
-    private void WeekScroll_ScrollChanged(object? sender, ScrollChangedEventArgs e)
-    {
-        if (_viewModel is null || sender is not ScrollViewer viewer)
-        {
-            return;
-        }
-
-        // 程序自身的定位（点「今天」/ 切视图归位）也会触发 ScrollChanged。
-        // 那种情况下不能再追加日期：追加会往 ItemsControl 里塞 28 个新容器，
-        // 布局在滚动动画中途整批重算，用户感觉到的是「点了今天要卡 1~2 秒」。
-        // 定位期间的目标行本来就在已铺开的范围内，也不需要追加。
-        if (_suppressWeekAutoExtend)
-        {
-            return;
-        }
-
-        // 只在用户**向下**滚动接近底部时才追加；程序初次布局时 Offset=0 不会命中。
-        var remaining = viewer.Extent.Height - viewer.Offset.Y - viewer.Viewport.Height;
-        var threshold = Math.Max(120, viewer.Viewport.Height / 3);
-        if (remaining <= threshold)
-        {
-            // 追加成功即可（AppLog 只有 Error 级别，这里不需要额外记录）。
-            _viewModel.ExtendWeekScroll();
-            return;
-        }
-
-        // 向上滚到接近顶部时往**前**铺更早的日期。
-        // 这是"回头看今天之前"能成立的关键：起始点虽然已经在今天之前，
-        // 但一路往上滚总会有到头的时候，这里负责继续往前接。
-        var top = viewer.Offset.Y;
-        if (top <= threshold)
-        {
-            _viewModel.ExtendWeekScrollBackward();
-        }
-    }
-
-    /// <summary>
-    /// 周视图左栏在**头部插入了 N 天**时回调：内容整体下移了 N 行，
-    /// 滚动偏移必须加上 N × 行高，否则用户当前看的那一天会瞬间往下跳一整屏。
-    ///
-    /// <para>与 <see cref="OnWeekScrollHeadTrimmed"/> 正好相反：那个是裁掉头部要**减**，
-    /// 这个是插入头部要**加**。两个方向都必须补偿，只补一个就会出现"往下滚很顺、往上滚会跳"。</para>
-    ///
-    /// <para>这里直接同步赋值是安全的：补偿只在**贴近顶部**时发生，加完仍在旧 Extent 的
-    /// 可滚动范围之内，不会被还没更新的 Extent 夹掉。（反方向就未必 —— 往下滚到底时
-    /// 若靠加偏移补偿，就会撞上旧上限，所以那条路径用的是"从头部裁掉、偏移往下减"。）</para>
-    /// </summary>
-    private void OnWeekScrollHeadPrepended(int addedDays)
-    {
-        if (WeekScrollViewer is null || _viewModel is null)
-        {
-            return;
-        }
-
-        var delta = addedDays * _viewModel.WeekScrollCellHeight;
-        var current = WeekScrollViewer.Offset.Y;
-        ApplyWeekOffset(current + delta);
-    }
-
-    /// <summary>
-    /// 周视图左栏超出上限、头部被裁掉 N 天时回调：内容整体上移了 N 行，
-    /// 滚动偏移必须下调 N × 行高，否则用户当前看到的位置会瞬间跳变。
-    /// 用程序化滚动闸门包住，避免这次补偿滚动又被误判成「滚到底」而再次追加。
-    /// </summary>
-    private void OnWeekScrollHeadTrimmed(int trimmedDays)
-    {
-        if (WeekScrollViewer is null || _viewModel is null)
-        {
-            return;
-        }
-
-        var delta = trimmedDays * _viewModel.WeekScrollCellHeight;
-        var current = WeekScrollViewer.Offset.Y;
-        ApplyWeekOffset(Math.Max(0, current - delta));
-    }
-
-    /// <summary>抑制「滚到接近底部就追加日期」的闸门。<see cref="ScrollWeekToToday"/> 在赋值 Offset
-    /// 前后把它置位，避免程序化滚动被误判成用户滚到底。</summary>
-    private bool _suppressWeekAutoExtend;
 
     /// <summary>顶栏左右内边距 + 列间距的固定开销（Padding 8,4 两侧 + 三列之间的间距）。</summary>
     private const double TopBarHorizontalChrome = 24.0;
@@ -3285,18 +2728,7 @@ public partial class MainWindow : Window
         var b = new WindowBounds(Position.X, Position.Y, Width, Height);
         var s = _viewModel.Settings;
         s.WindowBounds = b;
-        switch (s.ViewMode)
-        {
-            case CalendarViewMode.Month:
-                s.MonthWindowBounds = b;
-                break;
-            case CalendarViewMode.Week:
-                s.WeekWindowBounds = b;
-                break;
-            case CalendarViewMode.Year:
-                s.YearWindowBounds = b;
-                break;
-        }
+        s.MonthWindowBounds = b;
 
         _viewModel.MarkDirty();
     }
@@ -3320,7 +2752,6 @@ public partial class MainWindow : Window
         if (TaskFrom(sender) is { IsCompleted: false } task)
         {
             _viewModel?.ToggleTaskCompletion(task.Id);
-            _ = PushCompletionToMindMapAsync(task.Model);
         }
     }
 
@@ -3329,7 +2760,6 @@ public partial class MainWindow : Window
         if (TaskFrom(sender) is { IsCompleted: true } task)
         {
             _viewModel?.ToggleTaskCompletion(task.Id);
-            _ = PushCompletionToMindMapAsync(task.Model);
         }
     }
 
@@ -3342,7 +2772,6 @@ public partial class MainWindow : Window
         if (TaskFrom(sender) is { IsCompleted: true } task)
         {
             _viewModel?.ToggleTaskCompletion(task.Id);
-            _ = PushCompletionToMindMapAsync(task.Model);
         }
     }
 
@@ -3392,16 +2821,8 @@ public partial class MainWindow : Window
         // 弹窗期间挡住「焦点离开表单就提交草稿」的逻辑
         _modalDialogOpen = true;
 
-        // 嵌入桌面模式下主窗体置底且不激活，模态显示会被一起压底／抢不到激活；
-        // 与设置窗口同一策略，改非模态打开，收尾统一走 Closed 回调。
-        if (_config.EmbedDesktop)
-        {
-            dialog.Show();
-        }
-        else
-        {
-            _ = dialog.ShowDialog(this);
-        }
+        // 主窗体永远在桌面层，弹窗作为独立浮窗显示，收尾统一走 Closed 回调。
+        dialog.Show();
     }
 
     private void DeleteTask_Click(object? sender, RoutedEventArgs e)
@@ -3426,7 +2847,6 @@ public partial class MainWindow : Window
         }
 
         _viewModel?.ToggleTaskCompletion(task.Id);
-        _ = PushCompletionToMindMapAsync(task.Model);
     }
 
     // ===== 任务标题行内编辑 =====
@@ -3935,6 +3355,26 @@ public partial class MainWindow : Window
     /// <summary>窗口边缘的命中宽度（与 WPF 宿主一致）。</summary>
     private const double ResizeEdgeSize = 8;
 
+    /// <summary>桌面层直接拖动 / 缩放的状态机（参照 Notes NoteWindow）。</summary>
+    private enum ShellDragMode
+    {
+        None,
+        MovePending,
+        Moving,
+        Resizing,
+    }
+
+    private ShellDragMode _shellDragMode;
+    private PixelPoint _shellDragPointerOrigin;
+    private PixelPoint _shellDragWindowOrigin;
+    private Size _shellDragWindowOriginSize;
+    private WindowEdge _shellDragEdge;
+
+    // Windows 下缩放走 Win32 物理像素矩形（见 ApplyShellResizeWin32）：
+    // 按下时记住窗口屏幕矩形与光标屏幕坐标，之后每次移动都用「当前光标 − 按下光标」算增量。
+    private NativeRect _shellDragWindowOriginPx;
+    private bool _shellDragHasWin32Rect;
+
     private void Shell_PointerPressed(object? sender, PointerPressedEventArgs e)
     {
         if (_config.LockWindow || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
@@ -3950,27 +3390,78 @@ public partial class MainWindow : Window
             return;
         }
 
-        var edge = GetEdgeAtPosition(e.GetPosition(this));
+        var local = e.GetPosition(this);
+        var edge = GetEdgeAtPosition(local);
+        // 屏幕坐标一律取 Win32 光标位置（物理像素）：窗口是挂在桌面宿主下的 WS_CHILD 子窗口，
+        // Avalonia 的 PointToScreen / Position 在这种子窗口上做过额外的父子坐标换算，
+        // 曾导致拖右下角时方向相反（往里面拖反而变大）。直接用系统光标坐标最可靠。
+        _shellDragPointerOrigin = TryGetCursorScreenPoint(out var cursorPoint)
+            ? cursorPoint
+            : this.PointToScreen(local);
+        _shellDragWindowOrigin = Position;
+        _shellDragWindowOriginSize = ClientSize;
+        _shellDragWindowOriginPx = default;
+        _shellDragHasWin32Rect = OperatingSystem.IsWindows()
+                                 && TryGetWindowRectPx(out _shellDragWindowOriginPx);
+
         if (edge is not null)
         {
-            BeginResizeDrag(edge.Value, e);
+            _shellDragEdge = edge.Value;
+            _shellDragMode = ShellDragMode.Resizing;
+            e.Pointer.Capture(Shell);
             e.Handled = true;
             return;
         }
 
-        try
-        {
-            BeginMoveDrag(e);
-            e.Handled = true;
-        }
-        catch (InvalidOperationException)
-        {
-            // 桌面嵌入 / 子窗口等状态下系统可能中断拖动，忽略即可（与 WPF 宿主同样兜底）。
-        }
+        // 移动先等超过阈值再捕获指针：单击（含双击日期格）不受影响。
+        _shellDragMode = ShellDragMode.MovePending;
     }
 
     private void Shell_PointerMoved(object? sender, PointerEventArgs e)
     {
+        if (_shellDragMode != ShellDragMode.None)
+        {
+            if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+            {
+                EndShellDrag();
+                return;
+            }
+
+            var pointer = TryGetCursorScreenPoint(out var cursorPoint)
+                ? cursorPoint
+                : this.PointToScreen(e.GetPosition(this));
+            if (_shellDragMode == ShellDragMode.MovePending)
+            {
+                var scale = RenderScaling > 0 ? RenderScaling : 1;
+                var threshold = Math.Max(4, (int)Math.Round(5 * scale));
+                if (Math.Abs(pointer.X - _shellDragPointerOrigin.X) < threshold
+                    && Math.Abs(pointer.Y - _shellDragPointerOrigin.Y) < threshold)
+                {
+                    return;
+                }
+
+                _shellDragMode = ShellDragMode.Moving;
+                e.Pointer.Capture(Shell);
+            }
+
+            if (_shellDragMode == ShellDragMode.Moving)
+            {
+                if (!(OperatingSystem.IsWindows() && _shellDragHasWin32Rect && TryApplyShellMoveWin32(pointer)))
+                {
+                    Position = new PixelPoint(
+                        _shellDragWindowOrigin.X + pointer.X - _shellDragPointerOrigin.X,
+                        _shellDragWindowOrigin.Y + pointer.Y - _shellDragPointerOrigin.Y);
+                }
+            }
+            else if (_shellDragMode == ShellDragMode.Resizing)
+            {
+                ApplyShellResize(pointer);
+            }
+
+            e.Handled = true;
+            return;
+        }
+
         ApplyResizeCursor(_config.LockWindow
             ? ArrowCursor
             : GetEdgeAtPosition(e.GetPosition(this)) switch
@@ -3981,6 +3472,237 @@ public partial class MainWindow : Window
                 WindowEdge.NorthEast or WindowEdge.SouthWest => new Cursor(StandardCursorType.TopRightCorner),
                 _ => ArrowCursor,
             });
+    }
+
+    private void Shell_PointerReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (_shellDragMode == ShellDragMode.None)
+        {
+            return;
+        }
+
+        EndShellDrag();
+        e.Pointer.Capture(null);
+        e.Handled = true;
+    }
+
+    private void EndShellDrag()
+    {
+        _shellDragMode = ShellDragMode.None;
+    }
+
+    /// <summary>直接修改窗口尺寸与位置，绕过系统原生拖拽的激活 / 抬升逻辑。</summary>
+    private void ApplyShellResize(PixelPoint pointer)
+    {
+        if (OperatingSystem.IsWindows() && _shellDragHasWin32Rect)
+        {
+            ApplyShellResizeWin32(pointer);
+            return;
+        }
+
+        var scale = RenderScaling > 0 ? RenderScaling : 1;
+        var rawDx = pointer.X - _shellDragPointerOrigin.X;
+        var rawDy = pointer.Y - _shellDragPointerOrigin.Y;
+        var dipDx = rawDx / scale;
+        var dipDy = rawDy / scale;
+
+        var origin = _shellDragWindowOrigin;
+        var size = _shellDragWindowOriginSize;
+        var x = origin.X;
+        var y = origin.Y;
+        var w = size.Width;
+        var h = size.Height;
+
+        if ((_shellDragEdge & WindowEdge.East) != 0)
+        {
+            w = Math.Max(MinWindowWidth, size.Width + dipDx);
+        }
+
+        if ((_shellDragEdge & WindowEdge.South) != 0)
+        {
+            h = Math.Max(MinWindowHeight, size.Height + dipDy);
+        }
+
+        if ((_shellDragEdge & WindowEdge.West) != 0)
+        {
+            w = Math.Max(MinWindowWidth, size.Width - dipDx);
+            x = origin.X + (int)Math.Round((size.Width - w) * scale);
+        }
+
+        if ((_shellDragEdge & WindowEdge.North) != 0)
+        {
+            h = Math.Max(MinWindowHeight, size.Height - dipDy);
+            y = origin.Y + (int)Math.Round((size.Height - h) * scale);
+        }
+
+        Width = w;
+        Height = h;
+        Position = new PixelPoint(x, y);
+    }
+
+    /// <summary>
+    /// Windows 下的缩放实现：全程用 Win32 物理像素（GetWindowRect / SetWindowPos）。
+    /// 屏幕坐标以光标位置为准，增量 = 当前光标 − 按下时光标；
+    /// 拖右边 / 下边时向外拖（dx、dy 为正）尺寸变大，向内拖变小 —— 方向由坐标差直接决定，
+    /// 不再经过 Avalonia 在 WS_CHILD 子窗口上的 Position / PointToScreen 换算。
+    /// </summary>
+    private void ApplyShellResizeWin32(PixelPoint pointer)
+    {
+        var hwnd = NativeHandle();
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var scale = RenderScaling > 0 ? RenderScaling : 1;
+        var dx = pointer.X - _shellDragPointerOrigin.X;
+        var dy = pointer.Y - _shellDragPointerOrigin.Y;
+
+        var origin = _shellDragWindowOriginPx;
+        var originWidth = Math.Max(1, origin.Right - origin.Left);
+        var originHeight = Math.Max(1, origin.Bottom - origin.Top);
+        var minW = Math.Max(1, (int)Math.Round(MinWindowWidth * scale));
+        var minH = Math.Max(1, (int)Math.Round(MinWindowHeight * scale));
+
+        var x = origin.Left;
+        var y = origin.Top;
+        var w = originWidth;
+        var h = originHeight;
+
+        if ((_shellDragEdge & WindowEdge.East) != 0)
+        {
+            w = Math.Max(minW, originWidth + dx);
+        }
+
+        if ((_shellDragEdge & WindowEdge.South) != 0)
+        {
+            h = Math.Max(minH, originHeight + dy);
+        }
+
+        if ((_shellDragEdge & WindowEdge.West) != 0)
+        {
+            w = Math.Max(minW, originWidth - dx);
+            x = origin.Right - w;
+        }
+
+        if ((_shellDragEdge & WindowEdge.North) != 0)
+        {
+            h = Math.Max(minH, originHeight - dy);
+            y = origin.Bottom - h;
+        }
+
+        // 子窗口的 SetWindowPos 坐标相对父窗口客户区：把屏幕坐标的左上角换算成父客户区坐标
+        var topLeft = new NativePoint { X = x, Y = y };
+        var parent = GetParent(hwnd);
+        if (parent != IntPtr.Zero)
+        {
+            MapWindowPoints(IntPtr.Zero, parent, ref topLeft, 1);
+        }
+
+        SetWindowPos(hwnd, IntPtr.Zero, topLeft.X, topLeft.Y, w, h,
+            SwpNoZOrder | SwpNoActivate | SwpNoOwnerZOrder);
+
+        // 同步 Avalonia 的逻辑尺寸：否则布局仍按旧的 Width / Height 约束，内容不会跟着缩放
+        var dipW = w / scale;
+        var dipH = h / scale;
+        if (Math.Abs(Width - dipW) > 0.01)
+        {
+            Width = dipW;
+        }
+
+        if (Math.Abs(Height - dipH) > 0.01)
+        {
+            Height = dipH;
+        }
+    }
+
+    /// <summary>
+    /// Windows 下的移动：与缩放同样全程用 Win32 物理像素（GetWindowRect + SetWindowPos），
+    /// 并把屏幕坐标换算成父窗口客户区坐标 —— 挂在桌面宿主下（WS_CHILD）时，
+    /// 副屏负坐标 / 宿主原点非 (0,0) 的场景不会出现偏移。
+    /// </summary>
+    private bool TryApplyShellMoveWin32(PixelPoint pointer)
+    {
+        var hwnd = NativeHandle();
+        if (hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        var x = _shellDragWindowOriginPx.Left + pointer.X - _shellDragPointerOrigin.X;
+        var y = _shellDragWindowOriginPx.Top + pointer.Y - _shellDragPointerOrigin.Y;
+        var topLeft = new NativePoint { X = x, Y = y };
+        var parent = GetParent(hwnd);
+        if (parent != IntPtr.Zero)
+        {
+            MapWindowPoints(IntPtr.Zero, parent, ref topLeft, 1);
+        }
+
+        return SetWindowPos(hwnd, IntPtr.Zero, topLeft.X, topLeft.Y, 0, 0,
+            SwpNoSize | SwpNoZOrder | SwpNoActivate);
+    }
+
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
+    private const uint SwpNoOwnerZOrder = 0x0200;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out NativePoint lpPoint);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(IntPtr hWnd, out NativeRect lpRect);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetParent(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern int MapWindowPoints(IntPtr hWndFrom, IntPtr hWndTo, ref NativePoint lpPoints, uint cPoints);
+
+    private bool TryGetCursorScreenPoint(out PixelPoint point)
+    {
+        if (OperatingSystem.IsWindows() && GetCursorPos(out var native))
+        {
+            point = new PixelPoint(native.X, native.Y);
+            return true;
+        }
+
+        point = default;
+        return false;
+    }
+
+    private bool TryGetWindowRectPx(out NativeRect rect)
+    {
+        var hwnd = NativeHandle();
+        if (OperatingSystem.IsWindows() && hwnd != IntPtr.Zero && GetWindowRect(hwnd, out rect))
+        {
+            return true;
+        }
+
+        rect = default;
+        return false;
     }
 
     /// <summary>
@@ -4137,9 +3859,6 @@ public partial class MainWindow : Window
             SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             CanResize = false,
-            // 必须置顶：这个框常常是「设置面板 → 检查更新」链路里弹的，而设置面板压在
-            // 置底嵌入的主窗体之上 —— 不置顶就会被设置面板盖住，用户点不到「确定」（用户上报的 bug）。
-            Topmost = true,
             Content = new StackPanel
             {
                 Margin = new Thickness(16),
@@ -4178,7 +3897,9 @@ public partial class MainWindow : Window
 
         // 定位到锚点月引发的滚动不参与边缘扩展判定，
         // 否则点「今天」往回跳会被当成"滚到顶了"，反手又插进一个月。
-        if (_programmaticScroll)
+        // 首屏定位尚未稳定前（_anchorScrollPending）也不参与：启动初期偏移可能被布局夹到 0，
+        // 此时插入上个月会打乱定位目标。
+        if (_programmaticScroll || _anchorScrollPending)
         {
             return;
         }
@@ -4229,132 +3950,115 @@ public partial class MainWindow : Window
     /// </summary>
     private void OnTimelineRebuilt()
     {
-        Dispatcher.UIThread.Post(() => ScrollViewportToAnchor(0), DispatcherPriority.Loaded);
+        ScheduleScrollToAnchor();
     }
 
     /// <summary>
-    /// 重试次数上限。刚切视图 / 首帧布局尚未跑完时，月份容器还没生成，
-    /// 需要等下一帧；但绝不能无限重试，否则就是一个死循环。
+    /// 请求把视口定位到锚点月（今天）。
+    ///
+    /// 容器与滚动范围都要等窗口显示 + 布局跑完才有效，而布局还可能被后续的窗口尺寸恢复、
+    /// 桌面嵌入、节假日刷新多次触发。所以这里用短间隔定时器反复校正，直到连续多次确认
+    /// 偏移稳定落在锚点月才收手 —— 只试一次或试几次就放弃，就是「重启后停在第一个月」的原因。
     /// </summary>
-    private const int MaxScrollAttempts = 5;
-
-    private void ScrollViewportToAnchor(int attempt)
+    private void ScheduleScrollToAnchor()
     {
         if (_viewModel is null)
         {
             return;
         }
 
-        bool done;
+        _anchorScrollPending = true;
+        _scrollRetryAttempt = 0;
+        _anchorScrollStableTicks = 0;
+
+        if (_scrollRetryTimer is null)
+        {
+            _scrollRetryTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
+            _scrollRetryTimer.Tick += (_, _) => OnScrollRetryTick();
+        }
+
+        _scrollRetryTimer.Stop();
+        _scrollRetryTimer.Start();
+    }
+
+    /// <summary>用户主动滚轮 / 点击时放弃首屏定位，避免和用户操作抢滚动位置。</summary>
+    private void CancelAnchorScroll()
+    {
+        if (!_anchorScrollPending)
+        {
+            return;
+        }
+
+        _anchorScrollPending = false;
+        _scrollRetryTimer?.Stop();
+    }
+
+    private void OnScrollRetryTick()
+    {
+        _scrollRetryAttempt++;
+        if (!_anchorScrollPending
+            || _viewModel is null
+            || _scrollRetryAttempt > MaxScrollRetryAttempts)
+        {
+            _anchorScrollPending = false;
+            _scrollRetryTimer?.Stop();
+            return;
+        }
+
+        if (TryScrollToAnchorOnce())
+        {
+            _anchorScrollStableTicks++;
+            if (_anchorScrollStableTicks >= AnchorScrollStableTicksRequired)
+            {
+                _anchorScrollPending = false;
+                _scrollRetryTimer?.Stop();
+            }
+        }
+        else
+        {
+            _anchorScrollStableTicks = 0;
+        }
+    }
+
+    /// <summary>尝试定位一次；返回 true 表示这一次确认已落在锚点月顶边。</summary>
+    private bool TryScrollToAnchorOnce()
+    {
+        if (_viewModel is null)
+        {
+            return true;
+        }
+
         try
         {
-            var anchor = _viewModel.TimelineAnchor;
-            done = _viewModel.Settings.ViewMode switch
-            {
-                CalendarViewMode.Month => ScrollMonthBlockToTop(anchor),
-                CalendarViewMode.Year => ScrollYearMonthToTop(anchor),
-                // 周视图左栏是一条可无限上下的滚动长列表，"现在看的是哪一段"同样由滚动位置表达。
-                // 用户翻到几周之后时点「今天」，必须把列表滚回今天所在那一周 ——
-                // 否则日期数据虽然回到了今天，画面却还停在原来那一段，看起来就是"点了没反应"。
-                CalendarViewMode.Week => ScrollWeekToToday(),
-                _ => true
-            };
+            return ScrollMonthBlockToTop(_viewModel.TimelineAnchor);
         }
         catch (Exception ex)
         {
-            // 定位失败不该影响主流程（这条路径首屏就会跑一次），记日志后作罢。
+            // 定位失败不该影响主流程，记日志后作罢。
             AppLog.Error(ex, "MainWindow.ScrollViewportToAnchor");
-            return;
-        }
-
-        if (!done && attempt < MaxScrollAttempts)
-        {
-            Dispatcher.UIThread.Post(() => ScrollViewportToAnchor(attempt + 1), DispatcherPriority.Loaded);
+            return false;
         }
     }
+
+    private DispatcherTimer? _scrollRetryTimer;
+    private int _scrollRetryAttempt;
+    private int _anchorScrollStableTicks;
+
+    /// <summary>首屏 / 重建后的锚点定位是否仍在进行（进行中时不触发时间轴边缘扩展）。</summary>
+    private bool _anchorScrollPending;
+
+    /// <summary>重试次数上限（60ms × 60 ≈ 3.6s），覆盖启动阶段的多轮布局。</summary>
+    private const int MaxScrollRetryAttempts = 60;
+
+    /// <summary>连续确认多少次（60ms × 8 ≈ 0.5s）偏移都稳定在锚点月才结束定位。</summary>
+    private const int AnchorScrollStableTicksRequired = 8;
 
     /// <summary>
-    /// 把周视图左栏滚到**今天居中**的位置。
-    ///
-    /// 左栏是一维的日期长列表，所以定位就是「目标行的索引 × 行高」。用行高算偏移而不是
-    /// <c>ScrollIntoView</c>：后者要先把容器虚拟化出来才拿得到，首帧/刚切视图时拿不到就会静默失败；
-    /// 行高是已知量（格子高度 + 下外边距），算出来直接赋值最稳。
-    ///
-    /// 目标是让今天那一行的**垂直中心对准视口中心** —— 一屏 7 格时，正好是
-    /// 上面 3 格、今天居中、下面 3 格。用"今天所在周的第一行"来定位是不对的：
-    /// 那样今天落在第 0~6 行取决于当天是星期几，每点一次位置都不一样。
+    /// 把月视图时间轴滚到指定月份块的顶边。返回 false 表示还没准备好（容器未排列 / 滚动范围未算出来 /
+    /// 偏移尚未落到目标），调用方应继续重试。
     /// </summary>
-    private bool ScrollWeekToToday()
+    private bool ScrollMonthBlockToTop(DateOnly month)
     {
-        if (WeekScrollViewer is null || _viewModel is null)
-        {
-            return true;
-        }
-
-        var todayIndex = _viewModel.IndexOfTodayInWeekScroll;
-        if (todayIndex < 0)
-        {
-            // 理论上不会发生（列表起点就在今天之前）。兜底滚回顶部。
-            ApplyWeekOffset(0);
-            return true;
-        }
-
-        var rowSpan = _viewModel.WeekScrollCellHeight + WeekDayRowBottomMargin;
-
-        // 今天上方要留出的高度 = (视口高 - 行高) / 2。
-        // 视口还没量出来（首帧 / 刚切视图）时它可能是 0，按"默认 7 格"这个常见情形算，
-        // 否则会退化成"今天贴在最顶上"，用户第一眼看到的就不居中。
-        var viewport = WeekScrollViewer.Viewport.Height;
-        var above = viewport > 0
-            ? Math.Max(0, (viewport - rowSpan) / 2)
-            : rowSpan * WeekCenterRowsFallback;
-
-        var target = (todayIndex * rowSpan) - above;
-
-        // 夹到可滚动范围内，避免超出上下限导致偏移被拒（赋值被忽略看起来就像"没生效"）。
-        var maxOffset = Math.Max(0, WeekScrollViewer.Extent.Height - WeekScrollViewer.Viewport.Height);
-        ApplyWeekOffset(Math.Clamp(target, 0, maxOffset));
-        return true;
-    }
-
-    /// <summary>视口还没量出来时，默认按"可见 7 格"给今天上方留 3 行的位置。</summary>
-    private const double WeekCenterRowsFallback = 3;
-
-    /// <summary>
-    /// 带闸门地设置周视图左栏的滚动偏移。
-    ///
-    /// 闸门关掉的这段时间里 <see cref="WeekScroll_ScrollChanged"/> 不会追加日期 —— 否则
-    /// 程序化滚动会被当成"用户滚到底"，在滚动还没稳定时往列表尾部塞 28 个容器，
-    /// 布局整批重算，表现为点「今天」后卡顿 1~2 秒。
-    ///
-    /// 用 <c>DispatcherPriority.Background</c> 复位而不是立即复位：Offset 赋值引发的
-    /// ScrollChanged 是异步派发的，立刻放开闸门会赶在它之前，等于没拦。
-    /// </summary>
-    private void ApplyWeekOffset(double offset)
-    {
-        if (WeekScrollViewer is null)
-        {
-            return;
-        }
-
-        _suppressWeekAutoExtend = true;
-        try
-        {
-            WeekScrollViewer.Offset = new Avalonia.Vector(0, offset);
-        }
-        finally
-        {
-            Dispatcher.UIThread.Post(
-                () => _suppressWeekAutoExtend = false,
-                DispatcherPriority.Background);
-        }
-    }
-
-    /// <summary>周视图日期行自带的下外边距（见 WeekDayRowTemplate 的 Margin="0,0,0,4"）。</summary>
-    private const double WeekDayRowBottomMargin = 4.0;
-
-    /// <summary>把月视图时间轴滚到指定月份块的顶边。返回 false 表示容器尚未生成，调用方应重试。</summary>
-    private bool ScrollMonthBlockToTop(DateOnly month)    {
         if (MonthScrollViewer is null || MonthItemsControl is null || _viewModel is null)
         {
             return true;
@@ -4367,8 +4071,22 @@ public partial class MainWindow : Window
             return true;
         }
 
+        // 视口 / 可滚动范围还没算出来：布局尚未完成，直接重试。
+        var viewportHeight = MonthScrollViewer.Viewport.Height;
+        var extentHeight = MonthScrollViewer.Extent.Height;
+        if (viewportHeight <= 0 || extentHeight <= 0)
+        {
+            return false;
+        }
+
+        // 内容全部装得下（窗口特别高）：本来就没有可滚动的空间，算定位完成。
+        if (extentHeight <= viewportHeight + 1)
+        {
+            return true;
+        }
+
         var container = FindContainer(MonthItemsControl, block);
-        if (container is null)
+        if (container is null || container.Bounds.Height <= 0 || !container.IsArrangeValid)
         {
             return false;
         }
@@ -4378,44 +4096,17 @@ public partial class MainWindow : Window
             return false;
         }
 
-        SetScrollOffset(MonthScrollViewer, origin.Y);
-        return true;
-    }
-
-    /// <summary>把年视图滚到锚点月的顶边。返回 false 表示容器尚未生成，调用方应重试。</summary>
-    private bool ScrollYearMonthToTop(DateOnly anchor)
-    {
-        if (YearScrollViewer is null || YearItemsControl is null || _viewModel is null)
-        {
-            return true;
-        }
-
-        // 年份对不上时（视图停在别的年份）不要瞎滚，否则会滚到"同月但不同年"那一格。
-        if (_viewModel.SelectedDate.Year != anchor.Year)
-        {
-            return true;
-        }
-
-        var target = _viewModel.YearMonths.FirstOrDefault(m => m.Month == anchor.Month);
-        if (target is null)
-        {
-            return true;
-        }
-
-        var container = FindContainer(YearItemsControl, target);
-        if (container is null)
+        var target = Math.Max(0, origin.Y);
+        // 锚点月不是第一个月时目标必须大于 0；拿到 0 说明布局还没把位置算对（容器刚生成、未排列），
+        // 不能当成「已经在目标位置」，否则重试会被提前终止。
+        if (_viewModel.TimelineMonths.IndexOf(block) > 0 && target < 1)
         {
             return false;
         }
 
-        if (container.TranslatePoint(new Point(0, 0), YearItemsControl) is not { } origin)
-        {
-            return false;
-        }
-
-        // 年视图是 3 列 × 4 行的宫格，留 8px 顶距，免得月份标题贴着上边缘。
-        SetScrollOffset(YearScrollViewer, origin.Y - 8);
-        return true;
+        SetScrollOffset(MonthScrollViewer, target);
+        // 布局尚未完成时偏移可能被夹到 0：校验是否真的滚到了目标位置，没到就继续重试
+        return Math.Abs(MonthScrollViewer.Offset.Y - target) < 2;
     }
 
     /// <summary>

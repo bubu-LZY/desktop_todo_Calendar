@@ -81,14 +81,14 @@ public sealed class HighPriorityStartupServiceTests
             <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
               <Actions Context="Author">
                 <Exec>
-                  <Command>C:\Users\lzy\AppData\Local\Programs\desktop_todo_Calendar\MicaAgenda.Desktop.exe</Command>
+                  <Command>C:\Users\tester\AppData\Local\Programs\desktop_todo_Calendar\MicaAgenda.Desktop.exe</Command>
                 </Exec>
               </Actions>
             </Task>
             """;
 
         Assert.Equal(
-            @"C:\Users\lzy\AppData\Local\Programs\desktop_todo_Calendar\MicaAgenda.Desktop.exe",
+            @"C:\Users\tester\AppData\Local\Programs\desktop_todo_Calendar\MicaAgenda.Desktop.exe",
             HighPriorityStartupService.ParseRegisteredExePath(xml));
     }
 

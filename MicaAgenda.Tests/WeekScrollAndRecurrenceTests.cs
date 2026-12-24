@@ -27,7 +27,7 @@ public sealed class WeekScrollAndRecurrenceTests
 
     // ===== 一、周视图：今天居中 + 向上翻看更早 =====
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周视图已移除")]
     public void WeekScroll_StartsWithThreeDaysBeforeToday_SoTodayIsTheFourthRow()
     {
         var viewModel = NewViewModel();
@@ -40,7 +40,7 @@ public sealed class WeekScrollAndRecurrenceTests
         Assert.Equal(new DateOnly(2026, 5, 13), viewModel.VisibleDays[6].Date);
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周视图已移除")]
     public void ExtendWeekScrollBackward_PrependsEarlierDatesAndNotifies()
     {
         var viewModel = NewViewModel();

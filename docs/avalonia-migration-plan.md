@@ -1,6 +1,6 @@
 # MicaAgenda WPF → Avalonia 迁移范围评估
 
-> 目标：同一套代码在 Windows / macOS / Linux 三平台打包发布，并与 my-mindmap-agent 做到**任务级双向同步**。
+> 目标：同一套代码在 Windows / macOS / Linux 三平台打包发布。
 > 本文档是迁移前的一次性范围清点，作为后续拆分任务的依据。
 
 ## 1. 现状清点
@@ -58,7 +58,7 @@
 
 两个关键验证结论：
 
-1. **`HttpListener` 是跨平台的。** 官方文档明确：Windows 上基于 `HTTP.sys`，**Linux/macOS 上是托管实现**，差异仅为「不支持 HTTPS、特性较少」。本项目两个服务器都只监听 `http://localhost:PORT/` 与 `http://127.0.0.1:PORT/` 明文，鉴权是自实现的 Bearer token（`AuthUtil`），不依赖 NTLM/Windows 认证 → **`McpServer` 与 `TaskApiServer` 零改动即可在 mac/Linux 运行**。这也是与 my-mindmap-agent 集成的关键链路，风险等级低。
+1. **`HttpListener` 是跨平台的。** 官方文档明确：Windows 上基于 `HTTP.sys`，**Linux/macOS 上是托管实现**，差异仅为「不支持 HTTPS、特性较少」。本项目两个服务器都只监听 `http://localhost:PORT/` 与 `http://127.0.0.1:PORT/` 明文，鉴权是自实现的 Bearer token（`AuthUtil`），不依赖 NTLM/Windows 认证 → **`McpServer` 与 `TaskApiServer` 零改动即可在 mac/Linux 运行**。风险等级低。
    - 参考：[HttpListener Class (Microsoft Learn)](https://learn.microsoft.com/en-us/dotnet/api/system.net.httplistener?view=net-9.0) —— “on Windows it's built on `HTTP.sys`, while on Linux and macOS it uses a managed implementation that doesn't support HTTPS”
 
 2. **数据目录会「能用但不地道」。** 13 处使用 `Environment.SpecialFolder.ApplicationData`：Windows → `%APPDATA%`，macOS/Linux → `~/.config`。功能可用，但 macOS 惯例是 `~/Library/Application Support`。建议抽一个 `AppPaths` 统一解析（mac 用 `~/Library/Application Support/MicaAgenda`），顺带把散落的路径拼接收口。
@@ -117,7 +117,6 @@
 3. **macOS 未签名分发的 Gatekeeper 拦截**：`.dmg` 双击会被拦。需决定是否走签名/公证，还是在文档中给 `xattr -dr com.apple.quarantine` 说明。
 4. **macOS 桌面嵌入无解**，只能砍掉或降级——需确认这是可接受的功能差异。
 5. **GPL-3.0 许可**：仓库为 GPL-3.0，跨平台发布时必须随附 LICENSE 与源码（源码 zip），不能只发二进制。
-6. 与 my-mindmap-agent 的同步：现有 `MindMapReviewSyncService` 只处理 `[MM复习]` 前缀任务的完成态，且依赖 REST `/api/desk-calendar/*`（其 DTO 缺 `updatedAt`）。要做**任务级双向同步**必须改用 MCP 通道，见 #30。
 
 ## 5. 已决策（2026-09-12）
 
@@ -134,5 +133,4 @@
 - [ ] `MicaAgenda.Tests` 全部通过（≥ 基线 45 例），且**测试项目已登记进 sln**（修掉静默 0 测试的缺陷）
 - [ ] Windows 端功能与现版对齐：视图切换（年/月/周）、任务增删改查、内联编辑、标签、托盘、主题与不透明度、备份、报表、提醒 webhook、MCP 服务、任务 API 服务
 - [ ] macOS / Linux 端可运行，且「桌面嵌入 / 高优先级自启」为隐藏而非报错
-- [ ] 与 my-mindmap-agent 的 MCP 通道在 mac/Linux 上可用（`http://127.0.0.1:<port>/mcp`）
 - [ ] Release 产物随附 GPL-3.0 LICENSE 与源码 zip

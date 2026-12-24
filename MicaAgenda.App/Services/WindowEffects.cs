@@ -73,10 +73,12 @@ public static class WindowEffects
     {
         var color = mode switch
         {
-            CalendarBackgroundMode.FrostedDark or CalendarBackgroundMode.Graphite => unchecked((int)0xCC202124),
-            CalendarBackgroundMode.AcrylicBlue => unchecked((int)0xCCDCEBFE),
-            CalendarBackgroundMode.AcrylicMint => unchecked((int)0xCCD1FAE5),
-            _ => unchecked((int)0xCCFFFFFF)
+            CalendarBackgroundMode.Slate => unchecked((int)0xFF262A31),
+            CalendarBackgroundMode.Sky => unchecked((int)0xFFF3F8FE),
+            CalendarBackgroundMode.Mint => unchecked((int)0xFFF2FBF6),
+            CalendarBackgroundMode.Blush => unchecked((int)0xFFFDF4F6),
+            CalendarBackgroundMode.Snow => unchecked((int)0xFFFFFFFF),
+            _ => unchecked((int)0xFFFFFCF4) // Paper
         };
 
         var accent = new AccentPolicy

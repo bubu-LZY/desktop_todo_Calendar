@@ -616,7 +616,7 @@
                     <StackPanel>
                         <StackPanel Style="{StaticResource SectionHeader}">
                             <Border Style="{StaticResource SectionBar}" />
-                            <TextBlock Text="自动备份" Style="{StaticResource GroupTitle}" />
+                            <TextBlock Text="自动备份（本地 + WebDAV）" Style="{StaticResource GroupTitle}" />
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
                             <CheckBox x:Name="BackupEnabledBox" Content="启用自动备份" Style="{StaticResource SoftCheckBox}" VerticalAlignment="Center" Margin="0,0,16,0" />
@@ -624,11 +624,50 @@
                             <TextBox x:Name="BackupTimeBox" Width="70" Style="{StaticResource InputBox}" />
                             <TextBlock Text="（HH:mm）" Style="{StaticResource HintText}" VerticalAlignment="Center" Margin="5,0,0,0" />
                         </StackPanel>
-                        <TextBlock Text="每天到点自动导出全年任务 JSON，保存到本地。" Style="{StaticResource HintText}" Margin="0,0,0,7" />
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
-                            <CheckBox x:Name="BackupSendFeishuBox" Content="备份后发送到飞书" Style="{StaticResource SoftCheckBox}" VerticalAlignment="Center" Margin="0,0,16,0" />
-                            <CheckBox x:Name="BackupSendWeComBox" Content="备份后发送到企业微信" Style="{StaticResource SoftCheckBox}" VerticalAlignment="Center" />
+                        <TextBlock Text="每天到点自动导出全年任务 JSON 到本地；填写 WebDAV 后同时上传到远端备份目录。" Style="{StaticResource HintText}" Margin="0,0,0,7" />
+                        <TextBlock Text="WebDAV 地址（如 https://dav.example.com/dav/ 或 http://127.0.0.1:5005）" Style="{StaticResource FieldLabel}" Margin="0,0,0,5" />
+                        <TextBox x:Name="WebDavUrlBox" Style="{StaticResource InputBox}" Margin="0,0,0,9" />
+                        <Grid Margin="0,0,0,9">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="12" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="用户名" Style="{StaticResource FieldLabel}" Margin="0,0,0,5" />
+                                <TextBox x:Name="WebDavUserBox" Style="{StaticResource InputBox}" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="密码 / 应用密码" Style="{StaticResource FieldLabel}" Margin="0,0,0,5" />
+                                <PasswordBox x:Name="WebDavPasswordBox" Padding="8,6" BorderBrush="#E2E6EB" BorderThickness="1" Background="#FFFFFF" />
+                            </StackPanel>
+                        </Grid>
+                        <Grid Margin="0,0,0,9">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="远端备份目录（留空 = 根目录）" Style="{StaticResource FieldLabel}" Margin="0,0,0,5" />
+                                <TextBox x:Name="WebDavDirBox" Style="{StaticResource InputBox}" />
+                            </StackPanel>
+                            <Button x:Name="TestWebDavButton" Grid.Column="1" Content="测试连接" Style="{StaticResource ActionButton}" Margin="8,0,0,0" VerticalAlignment="Bottom" Click="TestWebDav_Click" />
+                        </Grid>
+                        <TextBlock x:Name="WebDavTestStatus" Style="{StaticResource StatusText}" Margin="0,0,0,9" />
+                        <TextBlock Text="从 WebDAV 拉取备份并导入" Style="{StaticResource FieldLabel}" Margin="0,0,0,5" />
+                        <Grid Margin="0,0,0,9">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <ComboBox x:Name="WebDavBackupCombo" Grid.Column="0" />
+                            <Button x:Name="RefreshWebDavButton" Grid.Column="1" Content="刷新列表" Style="{StaticResource ActionButton}" Margin="8,0,0,0" Click="RefreshWebDavBackups_Click" />
+                        </Grid>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,9">
+                            <Button x:Name="ImportWebDavMergeButton" Content="导入所选（合并）" Style="{StaticResource ActionButton}" Click="ImportWebDavMerge_Click" />
+                            <Button x:Name="ImportWebDavRestoreButton" Content="覆盖导入（清空后恢复）" Style="{StaticResource ActionButton}" Margin="8,0,0,0" Click="ImportWebDavRestore_Click" />
                         </StackPanel>
+                        <TextBlock x:Name="WebDavImportStatus" Style="{StaticResource StatusText}" Margin="0,0,0,9" />
                         <StackPanel Orientation="Horizontal">
                             <Button x:Name="BackupNowButton" Content="立即备份" Style="{StaticResource ActionButton}" Click="BackupNow_Click" />
                             <Button Content="打开备份文件夹" Style="{StaticResource ActionButton}" Margin="8,0,0,0" Click="OpenBackupFolder_Click" />
@@ -646,26 +685,23 @@
                             <TextBlock Text="MCP 接口（供外部 AI 客户端连接）" Style="{StaticResource GroupTitle}" />
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
-                            <CheckBox x:Name="McpEnabledBox" Content="启用 MCP" Style="{StaticResource SoftCheckBox}" VerticalAlignment="Center" Margin="0,0,16,0" />
+                            <CheckBox x:Name="McpEnabledBox" Content="启用 MCP（监听 0.0.0.0，支持局域网 / 组网）" Style="{StaticResource SoftCheckBox}" VerticalAlignment="Center" Margin="0,0,16,0" />
                             <TextBlock Text="端口" Style="{StaticResource FieldLabel}" Margin="0,0,8,0" />
-                            <TextBox x:Name="McpPortBox" Width="80" Style="{StaticResource InputBox}" IsReadOnly="True" />
+                            <TextBox x:Name="McpPortBox" Width="80" Style="{StaticResource InputBox}" />
                         </StackPanel>
+                        <TextBlock Text="MCP 访问 Token（留空则沿用 HTTP API Token）" Style="{StaticResource FieldLabel}" Margin="0,0,0,5" />
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="McpTokenBox" Grid.Column="0" Style="{StaticResource InputBox}" />
+                            <Button Grid.Column="1" Content="重新生成" Style="{StaticResource ActionButton}" Margin="8,0,0,0" Click="RegenerateMcpToken_Click" />
+                        </Grid>
+                        <TextBlock Text="可连接地址（组网优先，可多选；勾选的地址会一并写入 MCP 配置 JSON）" Style="{StaticResource FieldLabel}" Margin="0,0,0,5" />
+                        <WrapPanel x:Name="McpAddressPanel" Margin="0,0,0,10" />
                         <TextBlock Text="MCP 端点地址" Style="{StaticResource FieldLabel}" Margin="0,0,0,5" />
-                        <TextBox x:Name="McpEndpointBox" Style="{StaticResource InputBox}" IsReadOnly="True" Margin="0,0,0,10" />
-                        <CheckBox x:Name="SyncMyMindMapBox" Content="同步 my mind map agent（把 [MM复习] 任务的勾选状态实时同步回复习计划；删除任务不删除复习计划）" Style="{StaticResource SoftCheckBox}" Margin="0,0,0,6" />
-                        <TextBlock Text="my mind map agent 本地 HTTP 地址" Style="{StaticResource FieldLabel}" Margin="0,0,0,5" />
-                        <TextBox x:Name="MindMapBaseUrlBox" Style="{StaticResource InputBox}" Margin="0,0,0,9" />
-                        <TextBlock Text="my mind map agent 本地 HTTP Token（端口 17800，不是 MCP Token）" Style="{StaticResource FieldLabel}" Margin="0,0,0,5" />
-                        <TextBox x:Name="MyMindMapTokenBox" Style="{StaticResource InputBox}" Margin="0,0,0,9" />
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,9">
-                            <Button x:Name="TestMyMindMapButton" Content="测试连接" Style="{StaticResource ActionButton}" Click="TestMyMindMap_Click" />
-                            <Button x:Name="SyncMindMapNowButton" Content="立即同步" Style="{StaticResource ActionButton}" Margin="8,0,0,0" Click="SyncMindMapNow_Click" />
-                            <TextBlock x:Name="MyMindMapTestStatus" Style="{StaticResource StatusText}" Margin="10,0,0,0" />
-                        </StackPanel>
-                        <TextBlock x:Name="SyncMindMapStatus" Style="{StaticResource StatusText}" Margin="0,0,0,9" />
-                        <TextBlock Margin="0,0,0,9">
-                            <Hyperlink Style="{StaticResource SoftLink}" Click="OpenMindMapAgentProject_Click">什么是 my mind map agent？</Hyperlink>
-                        </TextBlock>
+                        <TextBox x:Name="McpEndpointBox" Style="{StaticResource InputBox}" IsReadOnly="True" AcceptsReturn="True" Height="56" Margin="0,0,0,10" />
                         <StackPanel Orientation="Horizontal">
                             <Button x:Name="CopySkillDocButton" Content="复制 Skill 文档" Style="{StaticResource ActionButton}" Click="CopySkillDoc_Click" />
                             <Button x:Name="CopyMcpConfigButton" Content="复制 MCP 配置 JSON" Style="{StaticResource ActionButton}" Margin="8,0,0,0" Click="CopyMcpConfig_Click" />
@@ -710,7 +746,8 @@
                             <Border Style="{StaticResource SectionBar}" />
                             <TextBlock Text="桌面行为" Style="{StaticResource GroupTitle}" />
                         </StackPanel>
-                        <CheckBox x:Name="EmbedDesktopBox" Content="嵌入桌面（置底模式：沉在其他窗口之下）" Style="{StaticResource SoftCheckBox}" Margin="0,0,0,4" />
+                        <TextBlock Text="本程序只运行在真正的桌面层（作为桌面宿主的子窗口，贴在壁纸之上、普通窗口之下，Win+D 时跟着桌面一起显示），没有置顶或其他层级。"
+                                   Style="{StaticResource HintText}" TextWrapping="Wrap" Margin="0,0,0,8" />
                         <CheckBox x:Name="LockWindowBox" Content="锁定位置（禁止拖动 / 缩放）" Style="{StaticResource SoftCheckBox}" />
                         <CheckBox x:Name="AutoStartBox" Content="开机自启动" Style="{StaticResource SoftCheckBox}" Margin="0,4,0,0" />
                         <CheckBox x:Name="HighPriorityBox" Content="高优先级开机启动（首次设置需要管理员授权）" Style="{StaticResource SoftCheckBox}" Margin="0,4,0,0" />

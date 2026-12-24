@@ -4,6 +4,33 @@
              RequestedThemeVariant="Default">
   <Application.Styles>
     <FluentTheme />
+
+    <!-- 细滚动条：Fluent 默认滚动条偏粗且两端带上下箭头按钮，叠在桌面纸片上很突兀。
+         这里统一收成 6px 细线：隐藏两端箭头、只留一条圆角滑块，与便签一致的细线风格。 -->
+    <Style Selector="ScrollBar">
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
+    <Style Selector="ScrollBar:vertical">
+      <Setter Property="Width" Value="6" />
+      <Setter Property="MinWidth" Value="6" />
+    </Style>
+    <Style Selector="ScrollBar:horizontal">
+      <Setter Property="Height" Value="6" />
+      <Setter Property="MinHeight" Value="6" />
+    </Style>
+    <Style Selector="ScrollBar /template/ RepeatButton">
+      <Setter Property="IsVisible" Value="False" />
+      <Setter Property="Width" Value="0" />
+      <Setter Property="Height" Value="0" />
+      <Setter Property="MinWidth" Value="0" />
+      <Setter Property="MinHeight" Value="0" />
+    </Style>
+    <Style Selector="ScrollBar /template/ Thumb">
+      <Setter Property="CornerRadius" Value="3" />
+      <Setter Property="MinWidth" Value="18" />
+      <Setter Property="MinHeight" Value="18" />
+      <Setter Property="Background" Value="#66808080" />
+    </Style>
   </Application.Styles>
 
   <!-- 主题资源字典与自定义样式会在此处按 WPF 版的 6 套主题逐一迁移；

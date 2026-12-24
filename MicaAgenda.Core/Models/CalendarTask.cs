@@ -26,9 +26,8 @@ public sealed class CalendarTask
 
     /// <summary>
     /// 状态最后变更时间：完成、取消完成都会刷新。
-    /// 与 my-mindmap agent 同步复习计划时用它做时间戳仲裁——
-    /// 只有 CompletedAt 是不够的，取消完成后 CompletedAt 会被清空，
-    /// 无法判断"取消"这件事发生在对方"完成"之前还是之后。
+    /// 只有 CompletedAt 不够——取消完成后 CompletedAt 会被清空，
+    /// 无法保留「最后改动发生在什么时候」这一信息。
     /// </summary>
     public DateTimeOffset? UpdatedAt { get; set; }
 
@@ -40,8 +39,7 @@ public sealed class CalendarTask
 
     /// <summary>
     /// 任务当天的具体时间点（几点几分）。null = 用 <see cref="DefaultTime"/>（当天 9:00）。
-    /// 添加任务时在日期右边选；不选就存 null，行为上等同当天 9:00 ——
-    /// 这样与 my-mindmap agent 同步过来的复习任务（那边没有时间概念）保持同一份数据形态。
+    /// 添加任务时在日期右边选；不选就存 null，行为上等同当天 9:00。
     /// </summary>
     public TimeOnly? Time { get; set; }
 
@@ -128,20 +126,6 @@ public sealed class CalendarTask
         CompletedAt = null;
         UpdatedAt = DateTimeOffset.Now;
     }
-
-    /// <summary>
-    /// 同步回写：用对端给出的状态与时间戳更新本端，不覆盖为"当前时间"，
-    /// 否则会破坏下一次仲裁（本地时间戳被刷新成 now，反而盖过了对端真实的变更时刻）。
-    /// </summary>
-    public void ApplySyncedStatus(bool completed, DateTimeOffset at)
-    {
-        IsCompleted = completed;
-        CompletedAt = completed ? at : null;
-        UpdatedAt = at;
-    }
-
-    /// <summary>是否是复习同步管辖的复习任务（标题带复习前缀）。用户自己建的任务不参与同步。</summary>
-    public bool IsReviewTask => ReviewTaskTitle.IsReview(Title);
 
     /// <summary>创建日期（本地时区），用于"创建距今多久"一类展示。</summary>
     public DateOnly CreatedDate => DateOnly.FromDateTime(CreatedAt.LocalDateTime);
@@ -542,7 +526,4 @@ public sealed class CalendarTask
             RecurrenceInterval = 1;
         }
     }
-
-    /// <summary>同步仲裁用的状态时间戳（必不为 null，Normalize 后保证有值）。</summary>
-    public DateTimeOffset StatusTimestamp => UpdatedAt ?? CompletedAt ?? CreatedAt;
 }

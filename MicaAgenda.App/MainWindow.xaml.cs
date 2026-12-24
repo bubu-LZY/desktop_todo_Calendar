@@ -30,7 +30,6 @@ public partial class MainWindow : Window
     /// </summary>
     private bool _suppressAutoSave;
     private readonly DispatcherTimer _clockTimer;
-    private System.Threading.Timer? _gcTrimTimer;
     private MainViewModel? _viewModel;
     private AppConfig _config = new();
     private TaskApiServer? _apiServer;
@@ -38,7 +37,6 @@ public partial class MainWindow : Window
     private ReminderService? _reminderService;
     private BackupService? _backupService;
     private ReportService? _reportService;
-    private MindMapReviewSyncService? _mindMapSyncService;
     private TrayIconService? _trayIcon;
     private int? _loadedHolidayYear;
     private bool _isUiReady;
@@ -98,7 +96,7 @@ public partial class MainWindow : Window
     // 间隔 200ms：用户实测点「显示桌面」后窗口要等 1~2 秒才回来，说明「显示桌面」这条路径
     // 上后台事件钩子并不可靠（Win+D / 右下角细条把 WorkerW 提上来的同时前台窗口未必变化），
     // 只能靠轮询兜底。200ms = 一秒 5 次，每次几个只读调用、样式已是目标值就提前返回，开销远小于 UI 刷新本身。
-    private readonly DispatcherTimer _embedWatchdog = new() { Interval = TimeSpan.FromMilliseconds(200) };
+    private readonly DispatcherTimer _embedWatchdog = new() { Interval = TimeSpan.FromSeconds(1) };
 
     // SetWindowPos 常用 flag 组合
     private const uint SwpNomove = 0x0002;
@@ -121,11 +119,11 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        Title = "MicaAgenda v5.2.14";
+        Title = "MicaAgenda v6.0.0";
 
         // 窗口初始化前同步加载配置，确保桌面嵌入/锁定在首帧即生效
         _config = _configStore.Load();
-        ShowActivated = !_config.EmbedDesktop;
+        ShowActivated = false;
         // 托盘图标：关闭窗口后仍可重新打开 / 打开设置 / 退出
         _trayIcon = new TrayIconService(
             showWindow: ShowWindow,
@@ -379,8 +377,6 @@ public partial class MainWindow : Window
         _loadedHolidayYear = holidayYear;
 
         _viewModel = new MainViewModel(data, holidays: holidays, syncRoot: _syncRoot);
-        _viewModel.ReviewTaskDeleted += NotifyReviewDeletion;
-        _viewModel.ReviewTaskStatusChanged += OnReviewTaskStatusChanged;
         _viewModel.WeekScrollHeadTrimmed += OnWeekScrollHeadTrimmed;
         _viewModel.WeekScrollHeadPrepended += OnWeekScrollHeadPrepended;
 
@@ -393,13 +389,6 @@ public partial class MainWindow : Window
         ApplySettingsToWindow();
         _clockTimer.Start();
         ApplyViewHeightPolicy();
-
-        // 长驻挂件空闲时定期做一次「优化式」非阻塞 GC，把工作集还给系统（避免常驻内存越堆越高）。
-        _gcTrimTimer = new System.Threading.Timer(
-            _ => GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false),
-            null,
-            TimeSpan.FromMinutes(3),
-            TimeSpan.FromMinutes(3));
 
         _viewModel.TimelineRebuilt += OnTimelineRebuilt;
         _ = Dispatcher.BeginInvoke(new Action(ScrollTimelineToAnchor), DispatcherPriority.Loaded);
@@ -443,7 +432,6 @@ public partial class MainWindow : Window
             RunGuarded(StartReminderService, "Startup.Reminder");
             RunGuarded(StartBackupService, "Startup.Backup");
             RunGuarded(StartReportService, "Startup.Report");
-            RunGuarded(StartMindMapSyncService, "Startup.MindMapSync");
 
             // 联网刷新节假日：拿到后才会重建日历，放到最后以免打断首屏
             _ = RefreshHolidaysForVisibleYearAsync(force: true);
@@ -461,8 +449,7 @@ public partial class MainWindow : Window
             _viewModel.Data,
             _syncRoot,
             OnDataChangedFromApi,
-            _config.ApiToken,
-            NotifyReviewDeletion,
+            string.IsNullOrWhiteSpace(_config.McpToken) ? _config.ApiToken : _config.McpToken,
             configProvider: () => _config,
             hostActions: CreateHostActions());
         _mcpServer.Start(_config.McpPort);
@@ -477,7 +464,23 @@ public partial class MainWindow : Window
     {
         SendReportAsync = () => _reportService!.RunOnceAsync(),
         PreviewReport = () => _reportService!.Preview(),
-        RunBackupAsync = async () => McpHostActions.DescribeBackup(await _backupService!.RunBackupAsync())
+        RunBackupAsync = async () => McpHostActions.DescribeBackup(await _backupService!.RunBackupAsync()),
+        SaveConfigAsync = () => _configStore.SaveAsync(_config),
+        ListWebDavBackupsAsync = () => _backupService!.ListWebDavBackupsAsync(),
+        ImportWebDavBackupAsync = async (name, replaceExisting) =>
+        {
+            var entries = await _backupService!.ListWebDavBackupsAsync();
+            var entry = entries.FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase))
+                        ?? throw new InvalidOperationException($"远端没有找到备份：{name}。可先调用 list_webdav_backups 查看可用备份。");
+            var count = await _backupService.ImportWebDavBackupAsync(entry, replaceExisting);
+            OnDataChangedFromApi();
+            return count;
+        },
+        RefreshHolidaysAsync = async () =>
+        {
+            await RefreshHolidaysForVisibleYearAsync(force: true);
+            return "节假日数据已刷新并应用到日历。";
+        }
     };
 
     private void StartBackupService()
@@ -503,34 +506,6 @@ public partial class MainWindow : Window
             // 从后台线程回调，切回 UI 线程再提示
             Dispatcher.InvokeAsync(() => ShowToast("任务完成情况报告已推送"));
         };
-    }
-
-    private void StartMindMapSyncService()
-    {
-        if (_viewModel is null || _mindMapSyncService is not null)
-        {
-            return;
-        }
-
-        _mindMapSyncService = new MindMapReviewSyncService(
-            _viewModel.Data,
-            _syncRoot,
-            () => _config,
-            OnDataChangedFromApi);
-    }
-
-    /// <summary>
-    /// 设置窗口「立即同步」按钮的入口，返回同步结果文本。
-    /// 传入面板里当前填写的地址 / Token：用户常常还没点保存就先点「立即同步」验证，
-    /// 只按已保存配置走会拿到旧值（甚至提示"未开启同步"）。
-    /// </summary>
-    private async Task<string> SyncMindMapNowAsync(string baseUrl, string token)
-    {
-        if (_mindMapSyncService is null)
-        {
-            StartMindMapSyncService();
-        }
-        return await (_mindMapSyncService?.SyncNowAsync(baseUrl, token) ?? Task.FromResult("同步服务不可用"));
     }
 
     /// <summary>
@@ -565,8 +540,7 @@ public partial class MainWindow : Window
             _viewModel.Data,
             _syncRoot,
             _config.ApiToken,
-            OnDataChangedFromApi,
-            NotifyReviewDeletion);
+            OnDataChangedFromApi);
 
         if (_apiServer.Start(_config.ApiPort))
         {
@@ -679,13 +653,10 @@ public partial class MainWindow : Window
     protected override void OnActivated(EventArgs e)
     {
         base.OnActivated(e);
-
-        if (_config.EmbedDesktop)
-        {
-            Dispatcher.BeginInvoke(new Action(() =>
-                RunGuarded(LowerToBottom, "OnActivated.Lower")),
-                DispatcherPriority.Background);
-        }
+        // 真正桌面层：点击不抬升、不抢前台，只做低频挂载自愈。
+        Dispatcher.BeginInvoke(new Action(() =>
+            RunGuarded(() => DesktopEmbedService.EnsureEmbedded(this), "OnActivated.Ensure")),
+            DispatcherPriority.Background);
     }
 
     protected override void OnClosed(EventArgs e)
@@ -695,8 +666,6 @@ public partial class MainWindow : Window
             // 清理Toast窗口
             Helpers.ToastHelper.Cleanup();
 
-            _gcTrimTimer?.Dispose();
-            _gcTrimTimer = null;
 
             // 逐个兜底释放：任一服务 Dispose 抛异常都不能影响剩余资源的清理
             RunGuarded(() => _apiServer?.Dispose(), "OnClosed.ApiServer");
@@ -729,10 +698,7 @@ public partial class MainWindow : Window
     {
         Show();
         WindowState = WindowState.Normal;
-        if (_config.EmbedDesktop)
-        {
-            DesktopEmbedService.EmbedToDesktop(this);
-        }
+        DesktopEmbedService.EnsureEmbedded(this);
     }
 
     /// <summary>打开设置面板。</summary>
@@ -762,11 +728,10 @@ public partial class MainWindow : Window
                 _configStore,
                 () => SafeActivePrefix(_apiServer) ?? $"http://localhost:{_config.ApiPort}",
                 _backupService,
-                () => SafeActivePrefix(_mcpServer) is { } p ? $"{p}mcp" : $"http://localhost:{_config.McpPort}/mcp",
                 _holidayService,
                 _reportService)
             {
-                Owner = _config.EmbedDesktop ? null : this
+                Owner = null
             };
             dialog.ApplyRequested += OnSettingsApplied;
             dialog.TasksImported += () =>
@@ -786,7 +751,6 @@ public partial class MainWindow : Window
                 _ = SaveAsync();
                 return removed;
             };
-            dialog.MindMapSyncRequested += SyncMindMapNowAsync;
             dialog.ShowDialog();
         }
         catch (Exception ex)
@@ -824,11 +788,7 @@ public partial class MainWindow : Window
         // 必须用"保存前"的快照来比对：设置窗口与本类共用同一个 AppConfig 实例，
         // 保存时已经就地改写过，拿 _config 当旧值只会永远等于新值 ——
         // 于是下面这些"保存后立即生效"的分支从不执行，只能重启程序才生效。
-        var oldEmbed = previous.EmbedDesktop;
         var oldLock = previous.LockWindow;
-        var oldSyncEnabled = previous.SyncMyMindMapEnabled;
-        var oldSyncUrl = previous.MindMapBaseUrl;
-        var oldSyncToken = previous.MyMindMapToken;
         _config = config;
 
         RunGuarded(UpdateCloseButtonVisibility, "OnSettingsApplied.UpdateCloseButton");
@@ -874,35 +834,10 @@ public partial class MainWindow : Window
             StartReportService();
         }, "OnSettingsApplied.RestartReport");
 
-        // 桌面嵌入 / 锁定改动：保存后立即生效，不用重启。
-        // （之前只是弹"将在下次启动时生效"的提示——用户勾完发现没反应，误以为坏了，
-        //   而且设置保存历史上有 DialogResult 双调用 bug 会额外弹错误框，体验很差。）
-        if (oldEmbed != _config.EmbedDesktop)
-        {
-            // 关键：把嵌入操作延迟到 SettingsWindow 完全关闭后再执行。
-            // SettingsWindow 此时还是 Owner MicaAgenda 的状态，owned window 在
-            // owner 关闭完成前调 SetWindowPos(HWND_BOTTOM) 会被系统忽略
-            // （owned 永远画在 owner 上方，这是微软的设计）。
-            Dispatcher.BeginInvoke(new Action(() =>
-            {
-                RunGuarded(() =>
-                {
-                    if (_config.EmbedDesktop)
-                    {
-                        ForceLowerToBottom();
-                        DesktopEmbedService.SetNoActivateStyle(this, true);
-                        StartWindowWatchdog();
-                    }
-                    else
-                    {
-                        // 看门狗不能停：非嵌入模式仍需还原「显示桌面」造成的最小化。
-                        // tick 内部按 _config.EmbedDesktop 决定是否压底，关掉后只保留巡检。
-                        DesktopEmbedService.SetNoActivateStyle(this, false);
-                        RaiseToTop();
-                    }
-                }, "OnSettingsApplied.Embed");
-            }), System.Windows.Threading.DispatcherPriority.ContextIdle);
-        }
+        // 只支持真正的桌面层：设置保存后重新确认挂载，不提供层级切换。
+        Dispatcher.BeginInvoke(new Action(() =>
+            RunGuarded(() => DesktopEmbedService.EnsureEmbedded(this), "OnSettingsApplied.DesktopLayer")),
+            System.Windows.Threading.DispatcherPriority.ContextIdle);
 
         if (oldLock != _config.LockWindow)
         {
@@ -920,34 +855,6 @@ public partial class MainWindow : Window
             }, "OnSettingsApplied.Lock");
         }
 
-        // 刚开启同步（或改了地址 / Token）时立刻同步一次。否则要等定时器下一轮，
-        // 用户会觉得"勾了没反应"：定时器首跑只在程序启动 20 秒后触发，改设置并不会重排它。
-        if (_config.SyncMyMindMapEnabled
-            && (!oldSyncEnabled
-                || !string.Equals(oldSyncUrl, _config.MindMapBaseUrl, StringComparison.Ordinal)
-                || !string.Equals(oldSyncToken, _config.MyMindMapToken, StringComparison.Ordinal)))
-        {
-            _ = SyncMindMapSoonAsync();
-        }
-    }
-
-    /// <summary>设置保存后稍等一下再同步，留出设置窗口关闭与界面刷新的时间。</summary>
-    private async Task SyncMindMapSoonAsync()
-    {
-        try
-        {
-            await Task.Delay(1200);
-            var result = await SyncMindMapNowAsync(_config.MindMapBaseUrl, _config.MyMindMapToken);
-            if (result.Contains("同步完成", StringComparison.Ordinal))
-            {
-                // 从后台线程回调，切回 UI 线程再提示
-                _ = Dispatcher.InvokeAsync(() => ShowToast(result));
-            }
-        }
-        catch (Exception ex)
-        {
-            App.LogError(ex, "OnSettingsApplied.SyncMindMapSoon");
-        }
     }
 
     /// <summary>执行一段可能抛异常的逻辑并兜底记录日志，避免设置相关的异常中断调用链。</summary>
@@ -1974,118 +1881,40 @@ public partial class MainWindow : Window
             _embedWatchdogHooked = true;
             _embedWatchdog.Tick += (_, _) => ReinforceWindowChrome();
 
-            // 前台窗口一变（含「显示桌面」把桌面提为前台）就立刻纠一次 Z 序，
-            // 这样窗口被桌面层盖住的瞬间就能回来，不用等 2s 的下一轮 tick。
-            DesktopEmbedService.InstallForegroundWatch(() => ReinforceWindowChrome());
         }
 
         _embedWatchdog.Start();
     }
 
     /// <summary>
-    /// 把窗口外观重新拉回「桌面小部件」该有的样子（幂等，随时可重复调用）。
-    /// 由看门狗低频 tick 与前台事件钩子共同驱动。
+    /// <summary>
+    /// 低频保活巡检：自愈 Explorer 重启 / 宿主更换，绝不抬升窗口、绝不扫描全系统 Z 序。
     /// </summary>
     private void ReinforceWindowChrome()
     {
         try
         {
-            // ===== 免疫「显示桌面」：摘样式 + 还原，且必须"摘 → 还原 → 再摘" =====
-            //
-            //  ① 摘掉 WS_MINIMIZEBOX，让批量最小化从源头跳过本窗口；
-            //  ② 万一还是被带走（最小化 或 WS_VISIBLE 被清零），无激活还原。
-            //
-            // 关键在 ① 要做两次：实测发现还原用的 SW_RESTORE 会连带重建非客户区，
-            // 把刚摘掉的 WS_MINIMIZEBOX 又写回来 —— 于是下一轮 tick 窗口又是"可最小化"的，
-            // 系统随时能在还原的缝里再收一次（表现为反复消失）。所以还原后必须再摘一遍。
-            // 样式会被宿主/系统改回去，所以每个 tick 都要重放。
-            // 托盘「隐藏」会先打开 SuppressAutoRestore 闸门，不会被误伤。
-            DesktopEmbedService.StripMinimizeBox(this);
-
-            // ③ 第三道（也是唯一真正闭环的）防线：把最小化消息在窗口过程里直接吃掉。
-            //
-            // 前两道 —— 摘 WS_MINIMIZEBOX + 事后还原 —— 都只能"减少被收走的概率"
-            // 或"事后补救"，而施压是连续的，补救永远慢半拍（实测最坏 200ms 窗口期，
-            // 用户看到的就是闪一下没了）。装钩子之后窗口从未进入最小化态，问题从根上消失。
-            //
-            // 句柄会变，所以每 tick 调一次；方法内部幂等，句柄没变时只做一次句柄比较。
-            DesktopEmbedService.GuardAgainstMinimize(this);
-
-            if (DesktopEmbedService.RestoreIfMinimized(this))
-            {
-                DesktopEmbedService.StripMinimizeBox(this);
-
-                // 还原指令发出去了，但施压可能还在继续，窗口此刻未必真可见。
-                // 复查一次，没落地就立刻原 tick 重试，不必等 2s 后的下一轮。
-                for (var retry = 0; retry < RestoreRetryPerTick; retry++)
-                {
-                    if (!DesktopEmbedService.IsHiddenOrMinimized(this))
-                    {
-                        break;
-                    }
-
-                    DesktopEmbedService.RestoreIfMinimized(this);
-                    DesktopEmbedService.StripMinimizeBox(this);
-                }
-            }
-
-            // 普通嵌入桌面的目标是“始终沉在其他窗口之下”。这里不做悬停豁免，
-            // 每个 tick 都强制压底，避免点击后窗口被系统拉到最上面。
-            if (_config.EmbedDesktop)
-            {
-                DesktopEmbedService.EnsureEmbedded(this);
-            }
-            else
-            {
-                // 没开嵌入也要防被桌面层盖住：「显示桌面」浮起 WorkerW 时不挑模式，
-                // 本窗口一样会被压到桌面下面去。
-                DesktopEmbedService.KeepAboveDesktopLayer(this);
-            }
+            DesktopEmbedService.EnsureEmbedded(this);
         }
         catch (Exception ex)
         {
-            // 定时器 / 事件回调里的异常会直接终止程序，必须兜底
             App.LogError(ex, "EmbedWatchdog");
         }
     }
 
-    /// <summary>
-    /// 同一个看门狗 tick 内允许的还原重试次数。
-    ///
-    /// 施压是持续性的，一次 ShowWindow 可能刚好落在两次施压的缝里被立刻压回。
-    /// 等下一个 200ms tick 太慢（用户能明显看到窗口消失一段时间），所以在 tick 内小步重试。
-    /// 次数不能大：这里是 UI 线程，重试多了会反过来卡住界面。
-    /// </summary>
-    private const int RestoreRetryPerTick = 3;
-
-    /// <summary>
-    /// 按当前配置执行一次桌面嵌入。看门狗本身不依赖嵌入开关（非嵌入模式也要还原最小化），
-    /// 由 SourceInitialized 无条件启动；这里只在开启嵌入时补一次即时压底。
-    /// </summary>
+    /// <summary>挂到真正的桌面宿主（只支持桌面层，没有置顶或其他层级）。</summary>
     private void ApplyDesktopEmbed()
     {
-        // 幂等：Tick 只挂一次，重复调用 Start 不会叠加处理器。
         StartWindowWatchdog();
-
-        if (_config.EmbedDesktop)
-        {
-            DesktopEmbedService.EmbedToDesktop(this);
-            DesktopEmbedService.SetNoActivateStyle(this, true);
-        }
+        DesktopEmbedService.EmbedToDesktop(this);
+        DesktopEmbedService.SetNoActivateStyle(this, true);
     }
 
     private void Window_SourceInitialized(object sender, EventArgs e)
     {
-        // 缓存窗口句柄给看门狗做前台窗口对比（避免每帧都走一次 WindowInteropHelper）
         _embedHandle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-
-        // 桌面嵌入：不占任务栏、贴壁纸层、锁定位置
         DesktopEmbedService.HideFromTaskbar(this);
-
-        if (_config.EmbedDesktop)
-        {
-            DesktopEmbedService.SetNoActivateStyle(this, true);
-        }
+        DesktopEmbedService.SetNoActivateStyle(this, true);
 
         if (_viewModel is not null)
         {
@@ -2099,7 +1928,6 @@ public partial class MainWindow : Window
             DesktopEmbedService.LockWindow(this);
         }
 
-        // 更新 CloseButton 可见性
         UpdateCloseButtonVisibility();
         UpdateAiButton();
     }
@@ -2111,20 +1939,9 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 窗口失活（用户切到别的程序）时立刻沉到底层。
-    ///
-    /// Shell.MouseLeave 在 WS_EX_LAYERED 窗口上不可靠（被遮住时经常不触发），
-    /// 失活是最可靠的"用户已经离开 MicaAgenda"信号，配合 250ms 的看门狗
-    /// 双重兜底，可以保证mica 不会赖在 HWND_TOP 不下来。
-    /// </summary>
+    /// <summary>窗口失活：真正桌面层下不需要任何 Z 序操作。</summary>
     private void Window_Deactivated(object sender, EventArgs e)
     {
-        if (!_config.EmbedDesktop)
-        {
-            return;
-        }
-
-        RunGuarded(LowerToBottom, "Window_Deactivated.Lower");
     }
 
     private bool _clampInProgress;
@@ -2327,10 +2144,8 @@ public partial class MainWindow : Window
 
     // ===== 悬停置顶（解决"点击日期小方格没反应"） =====
     //
-    // 桌面嵌入模式下，窗口常驻 HWND_BOTTOM，被其他窗口（含桌面待办小组件）盖在下面，
-    // 点击会落到上层窗口——表现就是"点了没反应"。这里改成"悬停置顶、离开回沉"：
-    // 鼠标进入 MicaAgenda 时把窗口提到 HWND_TOP（让点击落到我们自己），短暂离开再回沉。
-    // 看门狗在悬停期间不会把窗口压回去（见 StartWindowWatchdog）。
+    // 真正桌面层下，窗口是桌面宿主的子窗口，永远在壁纸之上、普通窗口之下，
+    // 不通过「悬停置顶」交互；以下处理器保留空实现仅为兼容 XAML 绑定。
     private void Shell_MouseEnter(object sender, MouseEventArgs e)
     {
         // 嵌入模式不再通过“悬停置顶”交互：窗口必须始终沉在其它窗口之下。
@@ -2341,65 +2156,10 @@ public partial class MainWindow : Window
         // 嵌入模式不再依赖 MouseLeave 回沉，统一由看门狗强制压底。
     }
 
-    private void RaiseToTop()
-    {
-        try
-        {
-            var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-            if (handle == IntPtr.Zero)
-            {
-                return;
-            }
-
-            // HWND_TOP = (HWND)0 —— 提到普通 Z 序顶部（不抢全局焦点、不激活）
-            SetWindowPosHelper(handle, IntPtr.Zero, 0, 0, 0, 0, SwpNomove | SwpNosize | SwpNoactivate);
-        }
-        catch (Exception ex)
-        {
-            App.LogError(ex, "RaiseToTop");
-        }
-    }
-
-    private void LowerToBottom()
-    {
-        try
-        {
-            var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-            if (handle == IntPtr.Zero)
-            {
-                return;
-            }
-
-            // HWND_BOTTOM = (HWND)1
-            SetWindowPosHelper(handle, new IntPtr(1), 0, 0, 0, 0, SwpNomove | SwpNosize | SwpNoactivate);
-        }
-        catch (Exception ex)
-        {
-            App.LogError(ex, "LowerToBottom");
-        }
-    }
-
-    /// <summary>
-    /// 强制压底，绕过 IsCursorOverWindow 守卫。仅在用户主动操作后（如保存设置、托盘菜单）调用，
-    /// 此时用户预期看到窗口立刻沉底，不应该被"鼠标还停在窗口上"的判定挡住。
-    /// </summary>
-    private void ForceLowerToBottom()
-    {
-        try
-        {
-            var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-            if (handle == IntPtr.Zero)
-            {
-                return;
-            }
-
-            SetWindowPosHelper(handle, new IntPtr(1), 0, 0, 0, 0, SwpNomove | SwpNosize | SwpNoactivate);
-        }
-        catch (Exception ex)
-        {
-            App.LogError(ex, "ForceLowerToBottom");
-        }
-    }
+    // 只支持真正桌面层：不再抬升或压低窗口 Z 序，保留方法签名兼容既有调用点。
+    private void RaiseToTop() { }
+    private void LowerToBottom() { }
+    private void ForceLowerToBottom() { }
 
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowPos", SetLastError = true)]
     private static extern bool SetWindowPosHelper(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
@@ -3091,93 +2851,7 @@ public partial class MainWindow : Window
         {
             PreserveMonthScroll(() => _viewModel.ToggleTaskCompletion(task.Id));
             await SaveAsync();
-            await PushCompletionToMindMapAsync(task.Model);
         }
-    }
-
-    private async Task PushCompletionToMindMapAsync(CalendarTask task)
-    {
-        if (!_config.SyncMyMindMapEnabled || string.IsNullOrWhiteSpace(_config.MyMindMapToken)) return;
-        if (!task.IsReviewTask) return;
-        try
-        {
-            // 通过同步服务推送，携带 UpdatedAt（状态最后变更时间），供对端做时间戳仲裁
-            if (_mindMapSyncService is null)
-            {
-                StartMindMapSyncService();
-            }
-            if (_mindMapSyncService is not null)
-            {
-                await _mindMapSyncService.PushStatusAsync(_config.MyMindMapToken, task);
-            }
-        }
-        catch
-        {
-            // 静默：my-mindmap agent 未启动/Token 错误时不影响日历本机操作
-        }
-    }
-
-    /// <summary>
-    /// 复习任务被删除：通知 my-mindmap agent 一起删掉对应的复习周期。
-    ///
-    /// 界面删除走 <see cref="MainViewModel.ReviewTaskDeleted"/>，HTTP API 与 MCP 走构造时注入的回调 ——
-    /// 三条入口都要接，否则下一次同步会按对端复习计划把它重新建回来。
-    /// 推送要走网络，不能占着调用线程（可能是 HttpListener 后台线程），丢给线程池。
-    /// </summary>
-    /// <summary>
-    /// 复习任务的完成状态变了（单条勾选、批量「标记完成 / 还原未完成」，以及 HTTP API / MCP
-    /// 那两条由服务构造时注入的回调直接点名本方法）：立刻回推给 my-mindmap agent。
-    /// 推送要走网络，丢给线程池，别占着调用线程。
-    /// </summary>
-    private void OnReviewTaskStatusChanged(CalendarTask task)
-    {
-        if (!task.IsReviewTask)
-        {
-            return;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await PushCompletionToMindMapAsync(task);
-            }
-            catch
-            {
-                // 尽力而为：对端未启动 / Token 失效时不影响日历本机操作
-            }
-        });
-    }
-
-    private void NotifyReviewDeletion(CalendarTask task)
-    {
-        if (!task.IsReviewTask)
-        {
-            return;
-        }
-
-        if (_mindMapSyncService is null)
-        {
-            StartMindMapSyncService();
-        }
-
-        var service = _mindMapSyncService;
-        if (service is null)
-        {
-            return;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await service.RegisterReviewDeletionAsync(task);
-            }
-            catch
-            {
-                // 尽力而为：失败只影响对端清理，本机删除照旧
-            }
-        });
     }
 
     /// <summary>任务后的小复选框：快速勾选/取消完成状态。</summary>
@@ -3193,7 +2867,6 @@ public partial class MainWindow : Window
         {
             PreserveMonthScroll(() => _viewModel.ToggleTaskCompletion(task.Id));
             _ = SaveAsync();
-            _ = PushCompletionToMindMapAsync(task.Model);
         }
     }
 
@@ -3210,7 +2883,6 @@ public partial class MainWindow : Window
 
         PreserveMonthScroll(() => _viewModel.ToggleTaskCompletion(task.Id));
         _ = SaveAsync();
-        _ = PushCompletionToMindMapAsync(task.Model);
     }
 
     /// <summary>本周任务行：单击切换完成状态，双击进入编辑。</summary>
@@ -3233,7 +2905,6 @@ public partial class MainWindow : Window
         e.Handled = true;
         PreserveMonthScroll(() => _viewModel.ToggleTaskCompletion(task.Id));
         _ = SaveAsync();
-        _ = PushCompletionToMindMapAsync(task.Model);
     }
 
     private async void IncompleteTask_Click(object sender, RoutedEventArgs e)
@@ -3247,7 +2918,6 @@ public partial class MainWindow : Window
         {
             _viewModel.ToggleTaskCompletion(task.Id);
             await SaveAsync();
-            await PushCompletionToMindMapAsync(task.Model);
         }
     }
 

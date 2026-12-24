@@ -1,25 +1,23 @@
 using System.IO;
-using System.Net.Http;
-using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Threading;
 using MicaAgenda.App.Helpers;
 using MicaAgenda.App.Models;
 
 namespace MicaAgenda.App.Services;
 
 /// <summary>
-/// 自动备份：定时导出全年任务为 JSON，保存到本地并推送飞书/企业微信。
-/// 同时提供 JSON 的导入/导出能力。
+/// 自动备份：定时导出全年任务为 JSON，保存到本地，并在配置了 WebDAV 时自动上传到远端。
+/// 同时提供 JSON 的导入/导出、WebDAV 备份列表拉取与快速导入能力。
 /// </summary>
 public sealed class BackupService : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         Converters = { new JsonStringEnumConverter() }
     };
@@ -28,17 +26,17 @@ public sealed class BackupService : IDisposable
     private readonly object _syncRoot;
     private readonly Func<AppConfig> _configProvider;
     private readonly System.Threading.Timer _timer;
-    private readonly HttpClient _httpClient;
+    private readonly WebDavClient _webDav = new();
     private readonly object _stateLock = new();
     private DateOnly _lastBackupDate;
     private int _backing;
+    private DateTime _nextRetryAt = DateTime.MinValue;
 
     public BackupService(CalendarData data, object syncRoot, Func<AppConfig> configProvider)
     {
         _data = data;
         _syncRoot = syncRoot;
         _configProvider = configProvider;
-        _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
         _lastBackupDate = LoadLastBackupDate();
         // 立即执行一次（处理开机补备份），随后每 30 秒检查一次
         _timer = new System.Threading.Timer(_ => _ = CheckAsync(), null, TimeSpan.Zero, TimeSpan.FromSeconds(30));
@@ -123,14 +121,29 @@ public sealed class BackupService : IDisposable
                 return;
             }
 
-            // 已到（或已过）备份时间：执行备份。
-            // 只有本地保存或任一推送渠道成功时才记录“今天已备份”，否则下个周期继续重试。
-            var result = await RunBackupAsync();
-            var hasLocal = !string.IsNullOrWhiteSpace(result.LocalPath);
-            var hasPush = result.FeishuSent || result.WeComSent;
-            if (hasLocal || hasPush)
+            // 上次失败后的冷却期内不重试，避免 WebDAV 不可达时每 30 秒重复上传
+            if (now < _nextRetryAt)
             {
+                return;
+            }
+
+            // 已到（或已过）备份时间：执行备份。
+            // 判定"今天已备份"必须所有已启用的目标都成功：本地保存成功，且（未配置 WebDAV 或 WebDAV 上传成功）。
+            // 否则 5 分钟后重试，而不是把失败的一天当成已完成。
+            var result = await RunBackupAsync();
+            var localOk = !string.IsNullOrWhiteSpace(result.LocalPath);
+            var webDavConfigured = !string.IsNullOrWhiteSpace(config.WebDavUrl);
+            var webDavOk = !webDavConfigured || result.WebDavUploaded;
+
+            if (localOk && webDavOk)
+            {
+                _nextRetryAt = DateTime.MinValue;
                 SetLastBackupDate(today);
+            }
+            else
+            {
+                _nextRetryAt = DateTime.Now.AddMinutes(5);
+                AppLog.Error(null, "BackupService: 备份未完全成功，5 分钟后重试：" + string.Join("；", result.Errors));
             }
         }
         catch (Exception ex)
@@ -214,15 +227,20 @@ public sealed class BackupService : IDisposable
         }
     }
 
-    /// <summary>立即执行一次备份：导出全年任务 JSON 并推送到飞书/企微。</summary>
+    /// <summary>
+    /// 立即执行一次备份：导出全年任务 JSON，保存到本地；配置了 WebDAV 时再上传到远端。
+    /// 上传失败不会影响本地备份，失败原因记在 <see cref="BackupResult.Errors"/> 里。
+    /// </summary>
     public async Task<BackupResult> RunBackupAsync()
     {
         var config = _configProvider();
         var result = new BackupResult();
 
-        // 1. 导出 JSON
+        // 1. 导出 JSON（时间戳只取一次：本地文件与 WebDAV 远端文件名必须完全一致）
         string json;
-        var year = DateTime.Now.Year;
+        var now = DateTime.Now;
+        var year = now.Year;
+        var fileName = BuildBackupFileName(year, now);
         lock (_syncRoot)
         {
             json = BuildExportJson(year);
@@ -233,7 +251,6 @@ public sealed class BackupService : IDisposable
         {
             var dir = GetBackupDirectory();
             Directory.CreateDirectory(dir);
-            var fileName = $"micaagenda-backup-{year}-{DateTime.Now:yyyyMMdd-HHmmss}.json";
             var filePath = Path.Combine(dir, fileName);
             await File.WriteAllTextAsync(filePath, json, new UTF8Encoding(false));
             result.LocalPath = filePath;
@@ -247,35 +264,39 @@ public sealed class BackupService : IDisposable
             result.Errors.Add($"本地保存失败: {ex.Message}");
         }
 
-        // 3. 推送飞书（JSON 文本）- 仅当用户勾选"备份后发送到飞书"
-        if (config.BackupSendToFeishu && !string.IsNullOrWhiteSpace(config.FeishuWebhook))
+        // 3. 上传到 WebDAV（配置了地址才执行）
+        if (!string.IsNullOrWhiteSpace(config.WebDavUrl))
         {
             try
             {
-                await SendFeishuTextAsync(config.FeishuWebhook, json);
-                result.FeishuSent = true;
+                await _webDav.UploadAsync(
+                    config.WebDavUrl,
+                    config.WebDavUsername,
+                    config.WebDavPassword,
+                    config.WebDavDirectory,
+                    fileName,
+                    json);
+                result.WebDavUploaded = true;
+                result.WebDavRemotePath = BuildRemoteDisplayPath(config.WebDavDirectory, fileName);
             }
             catch (Exception ex)
             {
-                result.Errors.Add($"飞书推送失败: {ex.Message}");
-            }
-        }
-
-        // 4. 推送企微（JSON 文件）- 仅当用户勾选"备份后发送到企业微信"
-        if (config.BackupSendToWeCom && !string.IsNullOrWhiteSpace(config.WeComWebhook))
-        {
-            try
-            {
-                await SendWeComFileAsync(config.WeComWebhook, json);
-                result.WeComSent = true;
-            }
-            catch (Exception ex)
-            {
-                result.Errors.Add($"企微推送失败: {ex.Message}");
+                result.Errors.Add($"WebDAV 上传失败: {ex.Message}");
             }
         }
 
         return result;
+    }
+
+    /// <summary>备份文件名：micaagenda-backup-年份-yyyyMMdd-HHmmss.json。</summary>
+    public static string BuildBackupFileName(int year, DateTime timestamp)
+        => $"micaagenda-backup-{year}-{timestamp:yyyyMMdd-HHmmss}.json";
+
+    /// <summary>拼给界面展示的远端路径（不含服务器地址，避免日志里带出主机信息）。</summary>
+    public static string BuildRemoteDisplayPath(string? directory, string fileName)
+    {
+        var dir = (directory ?? string.Empty).Trim().Replace('\\', '/').Trim('/');
+        return dir.Length == 0 ? fileName : $"{dir}/{fileName}";
     }
 
     /// <summary>导出全年任务为 JSON 字符串。</summary>
@@ -287,11 +308,36 @@ public sealed class BackupService : IDisposable
         }
     }
 
-    /// <summary>从 JSON 导入任务（按 Id 合并，已存在的跳过）。返回新增数量。</summary>
-    public int ImportJson(string json)
+    /// <summary>
+    /// 从 JSON 导入任务。
+    /// <paramref name="replaceExisting"/> = false：按 Id 合并，已存在的跳过，返回新增数量；
+    /// = true：先清空现有全部任务再导入（覆盖恢复），返回导入数量。
+    /// </summary>
+    public int ImportJson(string json, bool replaceExisting = false)
     {
+        // 先确认确实是本程序的备份结构（含 tasks 字段），避免把任意 JSON 当成"0 条任务"静默导入
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("tasks", out var tasksEl)
+                || tasksEl.ValueKind != JsonValueKind.Array)
+            {
+                throw new InvalidOperationException("备份文件内容无法识别：缺少 tasks 数组。");
+            }
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException("备份文件不是合法的 JSON：" + ex.Message);
+        }
+
         var imported = JsonSerializer.Deserialize<BackupFile>(json, JsonOptions);
-        if (imported?.Tasks is null || imported.Tasks.Count == 0)
+        if (imported?.Tasks is null)
+        {
+            throw new InvalidOperationException("备份文件内容无法识别：缺少 tasks 字段。");
+        }
+
+        if (imported.Tasks.Count == 0 && !replaceExisting)
         {
             return 0;
         }
@@ -299,6 +345,11 @@ public sealed class BackupService : IDisposable
         int added = 0;
         lock (_syncRoot)
         {
+            if (replaceExisting)
+            {
+                _data.Tasks.Clear();
+            }
+
             var existingIds = _data.Tasks.Select(t => t.Id).ToHashSet();
             foreach (var task in imported.Tasks.OfType<CalendarTask>())
             {
@@ -322,6 +373,45 @@ public sealed class BackupService : IDisposable
         return added;
     }
 
+    // ===== WebDAV：测试 / 列出 / 拉取导入 =====
+
+    /// <summary>用面板当前填写的值测试 WebDAV 连接（不必先保存配置）。</summary>
+    public Task<WebDavTestResult> TestWebDavAsync(string url, string? userName, string? password, string? directory)
+        => _webDav.TestAsync(url, userName, password, directory);
+
+    /// <summary>按已保存的配置列出远端备份（最新在前）。</summary>
+    public Task<List<WebDavBackupEntry>> ListWebDavBackupsAsync()
+    {
+        var config = _configProvider();
+        return ListWebDavBackupsAsync(config.WebDavUrl, config.WebDavUsername, config.WebDavPassword, config.WebDavDirectory);
+    }
+
+    /// <summary>按面板当前填写的值列出远端备份（不必先保存配置）。</summary>
+    public Task<List<WebDavBackupEntry>> ListWebDavBackupsAsync(
+        string url, string? userName, string? password, string? directory)
+        => _webDav.ListBackupsAsync(url, userName, password, directory);
+
+    /// <summary>
+    /// 从 WebDAV 拉取指定备份并导入。
+    /// <paramref name="replaceExisting"/> = false 合并导入；= true 清空现有任务后覆盖恢复。
+    /// 返回导入的任务数。
+    /// </summary>
+    public async Task<int> ImportWebDavBackupAsync(WebDavBackupEntry entry, bool replaceExisting = false)
+    {
+        var config = _configProvider();
+        return await ImportWebDavBackupAsync(
+            entry, replaceExisting, config.WebDavUrl, config.WebDavUsername, config.WebDavPassword, config.WebDavDirectory);
+    }
+
+    /// <summary>按面板当前填写的值从 WebDAV 拉取指定备份并导入。</summary>
+    public async Task<int> ImportWebDavBackupAsync(
+        WebDavBackupEntry entry, bool replaceExisting,
+        string url, string? userName, string? password, string? directory)
+    {
+        var json = await _webDav.DownloadAsync(url, userName, password, directory, entry);
+        return ImportJson(json, replaceExisting);
+    }
+
     private string BuildExportJson(int year)
     {
         var tasks = _data.Tasks
@@ -342,83 +432,10 @@ public sealed class BackupService : IDisposable
         return JsonSerializer.Serialize(file, JsonOptions);
     }
 
-    private async Task SendFeishuTextAsync(string webhook, string json)
-    {
-        // 飞书 text 消息有长度限制（约 20KB），超长则截断
-        var text = json;
-        if (text.Length > 18000)
-        {
-            text = text[..18000] + "\n...（内容过长已截断，完整文件请从企微渠道或本地备份获取）";
-        }
-
-        var payload = new { msg_type = "text", content = new { text } };
-        await PostJsonAsync(webhook, payload);
-    }
-
-    private async Task SendWeComFileAsync(string webhook, string json)
-    {
-        var bytes = Encoding.UTF8.GetBytes(json);
-        var fileName = $"micaagenda-backup-{DateTime.Now:yyyyMMdd-HHmmss}.json";
-
-        // 1. 上传文件获取 media_id
-        var uploadUrl = BuildWeComUploadUrl(webhook);
-        string mediaId;
-        using (var form = new MultipartFormDataContent())
-        {
-            var fileContent = new ByteArrayContent(bytes);
-            fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-            form.Add(fileContent, "media", fileName);
-
-            using var response = await _httpClient.PostAsync(uploadUrl, form);
-            var body = await response.Content.ReadAsStringAsync();
-            using var doc = JsonDocument.Parse(body);
-            if (doc.RootElement.TryGetProperty("errcode", out var code) && code.GetInt32() != 0)
-            {
-                throw new InvalidOperationException($"上传失败: {body}");
-            }
-
-            mediaId = doc.RootElement.GetProperty("media_id").GetString()
-                ?? throw new InvalidOperationException("未返回 media_id");
-        }
-
-        // 2. 发送文件消息
-        var sendUrl = BuildWeComSendUrl(webhook);
-        var payload = new { msgtype = "file", file = new { media_id = mediaId } };
-        using var sendResponse = await _httpClient.PostAsync(
-            sendUrl,
-            new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json"));
-        var sendBody = await sendResponse.Content.ReadAsStringAsync();
-        using var sendDoc = JsonDocument.Parse(sendBody);
-        if (sendDoc.RootElement.TryGetProperty("errcode", out var sendCode) && sendCode.GetInt32() != 0)
-        {
-            throw new InvalidOperationException($"发送失败: {sendBody}");
-        }
-    }
-
-    private static string BuildWeComUploadUrl(string webhook)
-    {
-        // 从 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx 转为 upload_media
-        return webhook.Replace("/send?", "/upload_media?").Replace("/send", "/upload_media") + "&type=file";
-    }
-
-    private static string BuildWeComSendUrl(string webhook)
-    {
-        return webhook;
-    }
-
-    private async Task PostJsonAsync(string url, object payload)
-    {
-        var json = JsonSerializer.Serialize(payload);
-        using var content = new StringContent(json, Encoding.UTF8, "application/json");
-        using var response = await _httpClient.PostAsync(url, content);
-        var body = await response.Content.ReadAsStringAsync();
-        response.EnsureSuccessStatusCode();
-    }
-
     public void Dispose()
     {
         _timer.Dispose();
-        _httpClient.Dispose();
+        _webDav.Dispose();
     }
 
     /// <summary>导出文件的结构。</summary>
@@ -435,8 +452,8 @@ public sealed class BackupService : IDisposable
 /// <summary>备份执行结果。</summary>
 public sealed class BackupResult
 {
-    public bool FeishuSent { get; set; }
-    public bool WeComSent { get; set; }
+    public bool WebDavUploaded { get; set; }
+    public string? WebDavRemotePath { get; set; }
     public string? LocalPath { get; set; }
     public List<string> Errors { get; } = [];
 }

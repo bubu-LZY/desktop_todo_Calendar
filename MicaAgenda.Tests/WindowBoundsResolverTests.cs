@@ -20,12 +20,12 @@ public sealed class WindowBoundsResolverTests
         // 用户机器上真实存在的存档：通用记忆有正确位置，分视图条目是早期版本写入的「Left/Top 全 0」。
         var settings = new CalendarSettings
         {
-            ViewMode = CalendarViewMode.Week,
+            ViewMode = CalendarViewMode.Month,
             WindowBounds = new WindowBounds(1070, 21, 492.6666666666667, 500),
-            WeekWindowBounds = new WindowBounds(0, 0, 492.6666666666667, 500)
+            MonthWindowBounds = new WindowBounds(0, 0, 492.6666666666667, 500)
         };
 
-        var result = WindowBoundsResolver.ForStartup(settings, CalendarViewMode.Week, HostFallback);
+        var result = WindowBoundsResolver.ForStartup(settings, CalendarViewMode.Month, HostFallback);
 
         // 位置必须来自通用记忆 —— 这正是「重启后跑到左上角」的修复点。
         Assert.Equal(1070, result.Left);
@@ -60,10 +60,10 @@ public sealed class WindowBoundsResolverTests
         var settings = new CalendarSettings
         {
             WindowBounds = new WindowBounds(400, 150, 880, 600),
-            WeekWindowBounds = null
+            MonthWindowBounds = null
         };
 
-        var result = WindowBoundsResolver.ForStartup(settings, CalendarViewMode.Week, HostFallback);
+        var result = WindowBoundsResolver.ForStartup(settings, CalendarViewMode.Month, HostFallback);
 
         Assert.Equal(new WindowBounds(400, 150, 880, 600), result);
     }
@@ -85,18 +85,24 @@ public sealed class WindowBoundsResolverTests
     }
 
     [Fact]
-    public void ForStartup_TasksViewFallsBackToGlobalMemory()
+    public void ForStartup_HistoricalViewModesAllUseMonthMemory()
     {
-        // 任务视图没有自己的记忆槽位，应直接用通用记忆（位置 + 尺寸）。
+        // 只支持月视图：即便旧存档传了历史视图，也统一按月视图记忆恢复，不受周/年残留影响。
         var settings = new CalendarSettings
         {
             WindowBounds = new WindowBounds(520, 240, 760, 560),
-            WeekWindowBounds = new WindowBounds(1, 2, 480, 500)
+            MonthWindowBounds = new WindowBounds(1, 2, 480, 500),
+            WeekWindowBounds = new WindowBounds(3, 4, 111, 222)
         };
 
-        var result = WindowBoundsResolver.ForStartup(settings, CalendarViewMode.Tasks, HostFallback);
-
-        Assert.Equal(new WindowBounds(520, 240, 760, 560), result);
+        foreach (var mode in new[] { CalendarViewMode.Month, CalendarViewMode.Week, CalendarViewMode.Year, CalendarViewMode.Tasks })
+        {
+            var result = WindowBoundsResolver.ForStartup(settings, mode, HostFallback);
+            Assert.Equal(520, result.Left);
+            Assert.Equal(240, result.Top);
+            Assert.Equal(480, result.Width);
+            Assert.Equal(500, result.Height);
+        }
     }
 
     [Fact]

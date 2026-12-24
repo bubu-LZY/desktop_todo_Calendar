@@ -41,16 +41,9 @@ public static class WindowBoundsResolver
         // 只有 JSON 里被写成 null / 宽高为非正数时才退回 fallback。
         var global = IsUsable(settings.WindowBounds) ? settings.WindowBounds : fallback;
 
-        var perView = mode switch
-        {
-            CalendarViewMode.Month => settings.MonthWindowBounds,
-            CalendarViewMode.Week => settings.WeekWindowBounds,
-            CalendarViewMode.Year => settings.YearWindowBounds,
-            _ => null
-        };
-
-        // 尺寸优先用该视图自己的记忆（老数据 / 从没切过该视图时为 null）→ 退回通用记忆。
-        var size = IsUsable(perView) ? perView! : global;
+        // 只支持月视图：历史视图参数一律忽略，尺寸只取月视图记忆 → 退回通用记忆。
+        _ = mode;
+        var size = IsUsable(settings.MonthWindowBounds) ? settings.MonthWindowBounds! : global;
 
         return new WindowBounds(global.Left, global.Top, size.Width, size.Height);
     }

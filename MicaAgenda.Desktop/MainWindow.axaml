@@ -8,6 +8,7 @@
         MinWidth="300" MinHeight="240"
         Title="{Binding Title}"
         WindowDecorations="None"
+        TransparencyLevelHint="Transparent"
         Background="Transparent"
         Cursor="Arrow"
         SizeChanged="Window_SizeChanged"
@@ -72,7 +73,6 @@
     <SolidColorBrush x:Key="TodayCellBorderBrush" Color="#993B82F6" />
     <SolidColorBrush x:Key="SelectedCellBackgroundBrush" Color="#662563EB" />
     <SolidColorBrush x:Key="SelectedCellBorderBrush" Color="#FF2563EB" />
-    <SolidColorBrush x:Key="YearMonthBackgroundBrush" Color="#AFFFFFFF" />
     <SolidColorBrush x:Key="TaskBackgroundBrush" Color="#BAE9F7EF" />
     <SolidColorBrush x:Key="ImportantTaskBackgroundBrush" Color="#FFFECACA" />
     <SolidColorBrush x:Key="ImportantTaskBorderBrush" Color="#FFEF4444" />
@@ -88,6 +88,9 @@
     <SolidColorBrush x:Key="WeekTaskRowHoverBrush" Color="#14000000" />
     <SolidColorBrush x:Key="WeekDoneCheckBrush" Color="#FF157347" />
     <SolidColorBrush x:Key="WindowEdgeBrush" Color="#28000000" />
+    <SolidColorBrush x:Key="ShellPaperBrush" Color="#FFFFFCF4" />
+    <SolidColorBrush x:Key="RecurringBadgeBrush" Color="#FF1D4ED8" />
+    <SolidColorBrush x:Key="ToolbarBackgroundBrush" Color="#12000000" />
     <SolidColorBrush x:Key="ToolbarControlBackgroundBrush" Color="#AFFFFFFF" />
     <SolidColorBrush x:Key="ToolbarControlBorderBrush" Color="#22000000" />
     <SolidColorBrush x:Key="ToolbarControlHoverBrush" Color="#DFFFFFFF" />
@@ -242,117 +245,6 @@
       </Border>
     </DataTemplate>
 
-  <!-- ===== 周视图左栏的日期格子（竖排）=====
-       布局约定（用户明确要求）：
-       - **宽度固定**为 WeekScrollColumnWidth(132)，不随窗口缩放变化；
-         调窗口大小时变的是右侧「今日任务」面板宽度，左栏纹丝不动。
-       - **高度自适应**：由宿主按「左栏可用高度 ÷ 7」算出 WeekScrollCellHeight 回填，
-         让 7 个格子刚好铺满界面高度，纵向不留空。
-       → 所以格子是「定宽 + 变高」的矩形，不再强行做成正方形
-         （正方形会让格子左右两侧留出大片空白，而右面板反被挤窄）。
-       内容仍是「日 + 星期」+ 当天任务条，任务多时格子内部自己滚动而不是把格子撑高。
-       整列可上下滚动：默认停在开头（最近 7 天），往下滚看到后面日期的格子。
-       尺寸改动时记得同步 MicaAgenda.App/MainWindow.xaml 的同名模板。 -->
-  <DataTemplate x:Key="WeekDayRowTemplate" DataType="vm:DayCellViewModel">
-    <!-- 宽度用常量、高度绑 ViewModel 回填值。
-         这里用 $parent[Window].DataContext 取回 MainViewModel：格子模板的 DataContext 是
-         DayCellViewModel，拿不到宿主的尺寸属性，必须沿视觉树往上找到 Window。
-         x:CompileBindings 在本文件已关，所以不需要写类型转换。 -->
-    <Border Width="132"
-            Height="{Binding $parent[Window].DataContext.WeekScrollCellHeight}"
-            HorizontalAlignment="Left"
-            CornerRadius="6" Margin="0,0,0,4" Padding="5,4"
-            Classes="weekDayRow"
-            Classes.outmonth="{Binding IsOutMonth}"
-            Classes.today="{Binding IsToday}"
-            Classes.selected="{Binding IsSelected}"
-            PointerPressed="DayCell_PointerPressed">
-      <Grid RowDefinitions="Auto,*">
-        <!-- 行首：「日 + 星期」，选中时右侧出现 + 号（与月视图格子的规则一致） -->
-        <DockPanel Grid.Row="0" LastChildFill="False">
-          <Button DockPanel.Dock="Right" Content="+" FontSize="12" FontWeight="Bold"
-                  Width="17" Height="17" MinWidth="0" Padding="0" Margin="3,0,0,0"
-                  VerticalAlignment="Center"
-                  Click="AddTaskOnSelectedCell_Click" IsVisible="{Binding IsSelected}"
-                  ToolTip.Tip="给这一天添加任务" />
-          <TextBlock DockPanel.Dock="Right" Text="{Binding TaskCount}" FontSize="9"
-                     Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center"
-                     Margin="3,0,0,0" IsVisible="{Binding HasTasks}" />
-          <ItemsControl DockPanel.Dock="Right" ItemsSource="{Binding Holidays}"
-                        VerticalAlignment="Center" IsVisible="{Binding HasHolidays}">
-            <ItemsControl.ItemsPanel>
-              <ItemsPanelTemplate>
-                <StackPanel Orientation="Horizontal" />
-              </ItemsPanelTemplate>
-            </ItemsControl.ItemsPanel>
-            <ItemsControl.ItemTemplate>
-              <DataTemplate>
-                <Border Classes="holidayBadge" Classes.workday="{Binding IsMakeupWorkday}"
-                        CornerRadius="3" Margin="2,0,0,0" Padding="3,0" Height="14">
-                  <TextBlock Classes="holidayText" Text="{Binding BadgeText}" FontSize="9"
-                             VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                </Border>
-              </DataTemplate>
-            </ItemsControl.ItemTemplate>
-          </ItemsControl>
-          <!-- 日期块本身就是一个「日期 + 星期」的短标签 -->
-          <StackPanel Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">
-            <TextBlock Text="{Binding DayNumber}" FontWeight="SemiBold" FontSize="11.5"
-                       Foreground="{DynamicResource PrimaryTextBrush}" VerticalAlignment="Center" />
-            <TextBlock Text="{Binding WeekdayLabel}" FontSize="9.5"
-                       Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
-          </StackPanel>
-        </DockPanel>
-        <!-- 当天任务：格子高度固定，任务多时在格子内部滚动，不把格子撑高（保证正方形） -->
-        <ScrollViewer Grid.Row="1" Margin="0,2,0,0"
-                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-          <ItemsControl ItemsSource="{Binding Tasks}" ItemTemplate="{StaticResource TaskTemplate}" />
-        </ScrollViewer>
-        <!-- 格子里点「+」后弹出的快速添加表单。
-             周视图格子只有 132px 宽、还很矮，塞不下「标题 + 时间 + 提醒 + 按钮」，
-             同样用一个跟着格子走的悬浮层（Popup）展开。
-             之前这里**漏掉了这个 Popup**：点「+」只把 VM 的 IsAddingTask 置真、却没有任何东西
-             渲染出来 —— 用户看到的就是"点加号没反应"。补上后与月视图格子行为一致。 -->
-        <Popup Grid.Row="0" Grid.RowSpan="2"
-               IsOpen="{Binding IsAddingTask}" PlacementTarget="{Binding $parent[Border]}"
-               Placement="BottomEdgeAlignedLeft" HorizontalOffset="-2" VerticalOffset="4"
-               IsLightDismissEnabled="False">
-          <Border Classes="panel" CornerRadius="8" Padding="8,7" BorderThickness="1" Width="220"
-                  Tag="CellAddForm">
-            <StackPanel Spacing="5">
-              <DockPanel LastChildFill="False">
-                <TextBlock DockPanel.Dock="Left" Text="{Binding Header}" FontSize="11" FontWeight="SemiBold"
-                           Foreground="{DynamicResource PrimaryTextBrush}" VerticalAlignment="Center" />
-                <ctl:TimeField DockPanel.Dock="Right" Tag="CellTimeBox"
-                               HorizontalAlignment="Right" VerticalAlignment="Center"
-                               Time="{Binding DraftTime, Mode=TwoWay}"
-                               ToolTip.Tip="任务时刻，默认 09:00（滚轮 / ↑↓ 微调，Shift 分钟步进 1）" />
-              </DockPanel>
-              <TextBox Tag="CellDraftBox" Text="{Binding DraftTitle}"
-                       Padding="4,3" FontSize="11.5" MinHeight="22"
-                       PlaceholderText="任务内容，回车添加"
-                       KeyDown="InlineTaskTextBox_KeyDown" />
-              <Grid ColumnDefinitions="Auto,*">
-                <TextBlock Grid.Column="0" Text="提醒时间" FontSize="10.5" Margin="0,0,5,0"
-                           Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
-                <ctl:ReminderLeadPicker Grid.Column="1" Tag="CellLeadBox"
-                                        HorizontalAlignment="Left"
-                                        SelectedLabels="{Binding ReminderLeadLabels}"
-                                        FirstLeadSelected="CellLeadPicker_FirstSelected" />
-              </Grid>
-              <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="4">
-                <Button Content="取消" FontSize="10.5" Padding="8,2" MinHeight="0"
-                        Click="CellCancelAdd_Click" />
-                <Button Content="确定" FontSize="10.5" Padding="10,2" MinHeight="0"
-                        Click="CellCommitAdd_Click" />
-              </StackPanel>
-            </StackPanel>
-          </Border>
-        </Popup>
-      </Grid>
-    </Border>
-  </DataTemplate>
-
   <!-- ===== 月份块模板（时间轴）===== -->
   <DataTemplate x:Key="MonthBlockTemplate" DataType="vm:MonthBlockViewModel">
       <StackPanel Margin="0,0,0,12">
@@ -383,51 +275,6 @@
       </StackPanel>
     </DataTemplate>
 
-    <!-- ===== 年视图月份块模板 ===== -->
-    <DataTemplate x:Key="YearMonthTemplate" DataType="vm:MonthSummaryViewModel">
-      <Border Classes="card" BorderThickness="1"
-              CornerRadius="7" Margin="4" Padding="6">
-        <DockPanel LastChildFill="True">
-          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,4">
-            <TextBlock Text="{Binding Title}" FontSize="14" FontWeight="Bold" Foreground="{DynamicResource PrimaryTextBrush}" />
-            <TextBlock Text="{Binding TaskCount}" FontSize="11" Foreground="{DynamicResource MutedTextBrush}"
-                       VerticalAlignment="Center" Margin="6,1,0,0" />
-          </StackPanel>
-          <ItemsControl ItemsSource="{Binding Days}">
-            <ItemsControl.ItemsPanel>
-              <ItemsPanelTemplate>
-                <UniformGrid Columns="7" />
-              </ItemsPanelTemplate>
-            </ItemsControl.ItemsPanel>
-            <ItemsControl.ItemTemplate>
-              <DataTemplate DataType="vm:DayCellViewModel">
-                <Border Classes="yearCell" Classes.outmonth="{Binding IsOutMonth}"
-                        Classes.today="{Binding IsToday}" Classes.selected="{Binding IsSelected}"
-                        Height="24" Margin="1" Padding="3" CornerRadius="4"
-                        PointerPressed="DayCell_PointerPressed">
-                  <Grid>
-                    <!-- 字号绑定 VM 回填值：窗口缩小时月卡列宽变小，
-                         字号不同步缩小的话两位日期数字会被节日徽标盖住/裁掉
-                         （宿主 UpdateResponsiveLayout 按实际列宽回填，见 SetYearFontScale）。 -->
-                    <TextBlock Text="{Binding DayNumber}"
-                               FontSize="{Binding $parent[Window].DataContext.YearDayFontSize, FallbackValue=11}"
-                               Foreground="{DynamicResource PrimaryTextBrush}" />
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom">
-                      <TextBlock Text="{Binding FirstHolidayBadge}"
-                                 FontSize="{Binding $parent[Window].DataContext.YearBadgeFontSize, FallbackValue=9}"
-                                 FontWeight="Bold"
-                                 Foreground="{DynamicResource HolidayTextBrush}" Margin="0,0,3,0" IsVisible="{Binding HasHolidays}" />
-                      <Ellipse Width="6" Height="6" Fill="#22C55E" VerticalAlignment="Center"
-                               IsVisible="{Binding HasTasks}" />
-                    </StackPanel>
-                  </Grid>
-                </Border>
-              </DataTemplate>
-            </ItemsControl.ItemTemplate>
-          </ItemsControl>
-        </DockPanel>
-      </Border>
-    </DataTemplate>
 
     <!-- ===== 右侧面板：今日任务条目（复选框 + 标题/时间徽标 + 行内编辑 + 右键菜单）===== -->
     <DataTemplate x:Key="TodayTaskItemTemplate" DataType="vm:TaskItemViewModel">
@@ -746,49 +593,6 @@
       <Setter Property="BorderBrush" Value="{DynamicResource SelectedCellBorderBrush}" />
       <Setter Property="BorderThickness" Value="1.6" />
     </Style>
-    <!-- 周视图左栏的日期行：与 dayCell 同一套配色语义（今天 / 选中 / 非本月），
-         只是形状从正方形格子变成一行。行高不设死，由当天任务条数自然撑开。 -->
-    <Style Selector="Border.weekDayRow">
-      <Setter Property="Background" Value="{DynamicResource DayCellBackgroundBrush}" />
-      <Setter Property="BorderBrush" Value="{DynamicResource CellBorderBrush}" />
-      <Setter Property="BorderThickness" Value="0.5" />
-      <!-- 高度完全交给 WeekScrollCellHeight（宿主按「可用高度 ÷ 7」回填）控制，
-           这里不设 MinHeight —— 残留的下限会在矮窗口里反向把格子撑高，
-           导致「7 格铺满」算出来的高度失效、整列溢出。 -->
-    </Style>
-    <Style Selector="Border.weekDayRow.outmonth">
-      <Setter Property="Background" Value="{DynamicResource DayCellOutMonthBackgroundBrush}" />
-      <Setter Property="Opacity" Value="0.46" />
-    </Style>
-    <Style Selector="Border.weekDayRow.today">
-      <Setter Property="Background" Value="{DynamicResource TodayCellBackgroundBrush}" />
-      <Setter Property="BorderBrush" Value="{DynamicResource TodayCellBorderBrush}" />
-      <Setter Property="BorderThickness" Value="1.2" />
-    </Style>
-    <Style Selector="Border.weekDayRow.selected">
-      <Setter Property="Background" Value="{DynamicResource SelectedCellBackgroundBrush}" />
-      <Setter Property="BorderBrush" Value="{DynamicResource SelectedCellBorderBrush}" />
-      <Setter Property="BorderThickness" Value="1.6" />
-    </Style>
-    <!-- 年视图里的小格子：不画边框，只换底色 -->
-    <Style Selector="Border.yearCell">
-      <Setter Property="Background" Value="{DynamicResource DayCellBackgroundBrush}" />
-    </Style>
-    <Style Selector="Border.yearCell.outmonth">
-      <Setter Property="Background" Value="{DynamicResource DayCellOutMonthBackgroundBrush}" />
-      <Setter Property="Opacity" Value="0.46" />
-    </Style>
-    <Style Selector="Border.yearCell.today">
-      <Setter Property="Background" Value="{DynamicResource TodayCellBackgroundBrush}" />
-    </Style>
-    <Style Selector="Border.yearCell.selected">
-      <Setter Property="Background" Value="{DynamicResource SelectedCellBackgroundBrush}" />
-    </Style>
-    <!-- 年视图月份块 -->
-    <Style Selector="Border.card">
-      <Setter Property="Background" Value="{DynamicResource YearMonthBackgroundBrush}" />
-      <Setter Property="BorderBrush" Value="{DynamicResource CellBorderBrush}" />
-    </Style>
     <!-- 右侧任务面板 / 本周完成情况卡片 -->
     <Style Selector="Border.panel">
       <Setter Property="Background" Value="{DynamicResource TodayPanelBackgroundBrush}" />
@@ -840,6 +644,14 @@
       <Setter Property="Background" Value="{DynamicResource ToolbarControlBackgroundBrush}" />
       <Setter Property="BorderBrush" Value="{DynamicResource ToolbarControlBorderBrush}" />
       <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}" />
+      <Setter Property="Opacity" Value="0.38" />
+    </Style>
+    <!-- Notes 同款：整张纸片被悬停时顶栏动作区才完全浮现 -->
+    <Style Selector="Border.card:pointerover Button.toolbar">
+      <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="Button.toolbar:pointerover">
+      <Setter Property="Opacity" Value="1" />
     </Style>
     <!-- 窄窗时的两级紧凑档：顶栏入口在窄屏下都不可缺（窄屏正是任务视图，最需要加任务 / 开设置），
          所以只能逐级缩字号与内边距，不能隐藏。由 UpdateResponsiveLayout 按实测宽度自动切换。 -->
@@ -890,11 +702,6 @@
       <Setter Property="VerticalAlignment" Value="Center" />
       <Setter Property="HorizontalAlignment" Value="Center" />
       <Setter Property="Opacity" Value="0" />
-      <Setter Property="Transitions">
-        <Transitions>
-          <DoubleTransition Property="Opacity" Duration="0:0:0.16" Easing="CubicEaseOut" />
-        </Transitions>
-      </Setter>
     </Style>
     <Style Selector="Button.rowRestore /template/ ContentPresenter#PART_ContentPresenter">
       <Setter Property="Background" Value="Transparent" />
@@ -916,135 +723,57 @@
       <Setter Property="Foreground" Value="{DynamicResource ImportantTaskTextBrush}" />
     </Style>
 
-    <!-- ===== 全局柔和化：背景色变化都走 120ms 过渡，悬停不再生硬跳变 ===== -->
-    <Style Selector="Border.weekRow">
-      <Setter Property="Transitions">
-        <Transitions>
-          <BrushTransition Property="Background" Duration="0:0:0.12" />
-        </Transitions>
-      </Setter>
-    </Style>
-    <Style Selector="Border.weekGroup">
-      <Setter Property="Transitions">
-        <Transitions>
-          <BrushTransition Property="Background" Duration="0:0:0.12" />
-        </Transitions>
-      </Setter>
-    </Style>
-    <Style Selector="Border.taskPill">
-      <Setter Property="Transitions">
-        <Transitions>
-          <BrushTransition Property="Background" Duration="0:0:0.12" />
-          <BrushTransition Property="BorderBrush" Duration="0:0:0.12" />
-          <DoubleTransition Property="Opacity" Duration="0:0:0.18" Easing="CubicEaseOut" />
-        </Transitions>
-      </Setter>
-    </Style>
-    <Style Selector="Button.toolbar /template/ ContentPresenter#PART_ContentPresenter">
-      <Setter Property="Transitions">
-        <Transitions>
-          <BrushTransition Property="Background" Duration="0:0:0.12" />
-          <BrushTransition Property="BorderBrush" Duration="0:0:0.12" />
-        </Transitions>
-      </Setter>
-    </Style>
+    <!-- 按 Notes 口径去掉所有 BrushTransition / OpacityTransition：
+         桌面层子窗口上动画与重绘叠加是拖拽卡顿的主要来源，状态直接切换更跟手。 -->
   </Window.Styles>
 
-  <!-- 桌面挂件外壳：去掉系统标题栏（SystemDecorations=None）之后，
-       窗口本身完全透明，底色 / 圆角 / 细边框都画在这一层上 —— 与 WPF 宿主
-       （WindowStyle=None + AllowsTransparency）保持同一套外观。 -->
+  <!-- Notes 风格纸片外壳：四边 10px 透明带留给阴影，圆角 10、1px 主题描边、
+       0 8 18 0 #33000000 轻阴影。底色由 ThemeCatalog 按当前主题写入。 -->
   <Grid>
-    <Border x:Name="Shell"
-            CornerRadius="22"
+    <Border x:Name="Shell" Classes="card"
+            Margin="10"
+            CornerRadius="10"
             BorderThickness="1"
             BorderBrush="{DynamicResource WindowEdgeBrush}"
-            Background="#D8FFFFFF"
-            Padding="0"
+            Background="{DynamicResource ShellPaperBrush}"
+            BoxShadow="0 8 18 0 #33000000"
             ClipToBounds="True"
             PointerPressed="Shell_PointerPressed"
             PointerMoved="Shell_PointerMoved">
-      <!-- Panel 只做叠放：纹理层在下、内容在上。
-           Padding 从 Shell 挪到了内容 Grid 上（8 → 0 + Margin=8），布局结果完全一样，
-           但纹理层因此能铺满整块外壳 —— 留在 Border.Padding 里的话，
-           四周会留出一圈 8px 的"没纹理的相框"，一眼就看得出背景是拼接的。 -->
-      <Panel>
-        <Grid RowDefinitions="Auto,*" Margin="8">
-        <!-- ===== 顶栏（自适应，最宽两行）：日期信息 + 背景/透明度 + 今天 / 视图 / 设置 / 锁定 =====
-             窗口变窄时的降级顺序（由 UpdateResponsiveLayout 驱动，见宿主代码）：
-               ① 宽度够  → 全部单行展示；
-               ② 放不下了 → 先收起「背景 + 透明度」这两个装饰设置（DateInfoPanel 只剩日期 + 计数）；
-               ③ 还是放不下 → 换行：第一行只留日期信息，「今天 / 视图 / 设置 / 锁定」整体挪到第二行。
-             这样顶栏永远不会让按钮压在设置项上 —— 横向 StackPanel 超宽时默认是溢出绘制（互相覆盖），
-             这里靠「先藏后换行」把重叠消灭掉，而不是靠 ClipToBounds 把内容裁掉。
-             行高不锁死：Fluent 滑块拇指是 18px 圆形且模板带触摸边距，固定 26 行会把
-             拇指垂直裁成「穹顶」；只给 MinHeight 保底，让滑块按自然高度把行撑开，
-             其余 24px 高的控件垂直居中，中线自然对齐。 -->
-        <Border x:Name="TopBarBorder" Grid.Row="0" Padding="8,2" BorderBrush="{DynamicResource CellBorderBrush}" BorderThickness="0,0,0,1">
+      <Grid RowDefinitions="Auto,*" Margin="0">
+        <!-- ===== 顶栏：28px 纸片标题条，与捉羊便签一致；悬停时浮现动作区 ===== -->
+        <Border x:Name="TopBarBorder" Grid.Row="0" Padding="8,2" MinHeight="28"
+                Background="{DynamicResource ToolbarBackgroundBrush}"
+                BorderBrush="{DynamicResource CellBorderBrush}" BorderThickness="0,0,0,1">
           <Grid x:Name="TopBarGrid" RowDefinitions="Auto,Auto" ColumnDefinitions="Auto,Auto,*" MinHeight="24" VerticalAlignment="Center">
-            <!-- 左侧：日期 + 任务计数 + 背景/透明度（后两者按可用宽度逐级隐藏）。
-                 ClipToBounds 是防遮挡的兜底：水平 StackPanel 超宽时默认会溢出绘制到
-                 右侧按钮上（任务视图窗口很窄时日期文字就会盖住按钮），裁掉保证不越界。 -->
+            <!-- 左侧：日期 + 任务计数 + 主题 / 透明度（空间不足时先收起装饰设置） -->
             <StackPanel x:Name="DateInfoPanel" Grid.Row="0" Orientation="Horizontal" Spacing="8"
                         VerticalAlignment="Center" ClipToBounds="True">
-              <TextBlock Text="{Binding TodayDisplay}" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource PrimaryTextBrush}" VerticalAlignment="Center" />
-              <!-- 今日 / 本周计数：窄到一定程度后隐藏，给右侧常驻按钮让位 -->
+              <TextBlock Text="{Binding TodayDisplay}" FontSize="11.5" FontWeight="SemiBold"
+                         Foreground="{DynamicResource PrimaryTextBrush}" VerticalAlignment="Center" />
               <StackPanel x:Name="TaskCountsPanel" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                 <TextBlock Text="{Binding TodayTaskCount}" FontSize="10.5" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
                 <TextBlock Text="{Binding ThisWeekTaskCount}" FontSize="10.5" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
               </StackPanel>
-              <!-- 背景 / 透明度：装饰性设置，空间不足时第一个被收起来 -->
               <StackPanel x:Name="ViewControlsPanel" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                <TextBlock x:Name="BackgroundLabel" Text="背景" FontSize="10.5" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
-                <!-- Height + MinHeight 同时锁死 24：Fluent 主题下 ComboBox 自然高度约 32，
-                     只给 MinHeight 限不住，会比右侧按钮高出一截。Padding 收紧避免文字/箭头被裁。 -->
-                <!-- 选项由 ThemeCatalog.All 在代码里生成（EnsureBackgroundModeItems），
-                     这里不再手写清单 —— 老版本 XAML 一份、调色板 switch 一份，加主题时很容易只改一处。 -->
-                <ComboBox x:Name="BackgroundModeBox" Width="104" Height="24" MinHeight="0" Padding="8,2"
+                <TextBlock x:Name="BackgroundLabel" Text="主题" FontSize="10.5" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
+                <!-- 选项由 ThemeCatalog.All 生成，与捉羊便签六套主题一致 -->
+                <ComboBox x:Name="BackgroundModeBox" Width="84" Height="24" MinHeight="0" Padding="8,2"
                           FontSize="10.5" VerticalContentAlignment="Center" VerticalAlignment="Center"
                           SelectionChanged="BackgroundMode_Changed" />
                 <TextBlock x:Name="OpacityLabel" Text="透明度" FontSize="10.5" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" Margin="4,0,0,0" />
-                <!-- 不能强压 Height：Fluent 滑块拇指是 18px 圆形且模板带触摸边距，
-                     高度锁 24 会把圆形拇指垂直裁成「半圆穹顶」。保持自然高度，
-                     由固定行高 + VerticalAlignment=Center 保证轨道与其他控件中线对齐。 -->
-                <Slider x:Name="OpacitySlider" Width="76" Minimum="0.02" Maximum="1"
+                <Slider x:Name="OpacitySlider" Width="72" Minimum="0.35" Maximum="1"
                         VerticalAlignment="Center"
                         ValueChanged="Opacity_Changed"
                         PointerWheelChanged="OpacitySlider_Wheel"
-                        ToolTip.Tip="鼠标悬停在此处滚动滚轮可调节透明度（按住 Shift 步进更大）" />
+                        ToolTip.Tip="鼠标悬停在此处滚动滚轮可调节纸片透明度（按住 Shift 步进更大）" />
               </StackPanel>
             </StackPanel>
-            <!-- 「今天 / 视图下拉 / 设置 / 锁定」这一组常驻按钮。
-                 它们只有 Width 变成 NaN 才愿意跟 DateInfoPanel 共处一行（Auto 列会无视可用宽度直接溢出），
-                 所以这里两组内容按需在「同一行右侧」和「第二行」之间搬家 —— 见 UpdateResponsiveLayout。
-                 Grid.Row/Column 走的是附加属性，代码里用 Grid.SetRow / Grid.SetColumn 即可搬。 -->
-            <!-- 「今天 / 视图下拉 / 统计 / 周期 / AI / 设置 / 锁定」这一组常驻按钮。
-                 用**水平 StackPanel + 固定间距**，按钮彼此紧挨，中间不留人为空白。
-                 （早期版本用「Auto 列 + * 弹性列」交替排布，想让换行后按钮铺满整行、
-                   右边缘与下方内容区对齐；但窗口一窄，那些 * 列会吸收大量余量，
-                   变成按钮之间几个大空洞 —— 用户明确反馈"看起来非常奇怪"，故改回紧凑排列。）
-                 整组靠右：与日期信息同处一行时本来就在右侧；换行到第二行时也靠右，
-                 这样"锁定"仍贴着窗口右边，视觉锚点不乱。
-                 Grid.Row/Column 走附加属性，代码里用 Grid.SetRow / Grid.SetColumn 搬行。 -->
+            <!-- 右侧动作区：静息态低调，悬停整张卡片时浮现（Notes 同款） -->
             <StackPanel x:Name="TopActionPanel" Grid.Row="0" Grid.Column="1"
-                        Orientation="Horizontal" Spacing="6"
+                        Orientation="Horizontal" Spacing="4"
                         HorizontalAlignment="Right" VerticalAlignment="Center">
-              <Button Grid.Column="0" Classes="toolbar" Content="今天" VerticalAlignment="Center" Click="Today_Click" />
-              <!-- 视图切换下拉：月 / 周 / 年 / 任务视图都收在这里，顶栏不再一字排开 -->
-              <Button x:Name="ViewMenuButton" Classes="toolbar" VerticalAlignment="Center">
-                <Button.Flyout>
-                  <MenuFlyout Opening="ViewMenu_Opening">
-                    <MenuItem x:Name="ViewMonthItem" Header="月视图" Click="MonthView_Click" />
-                    <MenuItem x:Name="ViewWeekItem" Header="周视图" Click="WeekView_Click" />
-                    <MenuItem x:Name="ViewYearItem" Header="年视图" Click="YearView_Click" />
-                    <MenuItem x:Name="ViewTaskItem" Header="任务视图" Click="TaskView_Click" />
-                  </MenuFlyout>
-                </Button.Flyout>
-                <StackPanel Orientation="Horizontal" Spacing="4"
-                            HorizontalAlignment="Center" VerticalAlignment="Center">
-                  <TextBlock Text="{Binding CurrentViewLabel}" VerticalAlignment="Center" />
-                  <TextBlock Text="▾" FontSize="9" Opacity="0.55" VerticalAlignment="Center" />
-                </StackPanel>
-              </Button>
+              <Button Classes="toolbar" Content="今天" VerticalAlignment="Center" Click="Today_Click" />
               <Button Classes="toolbar" Content="统计" VerticalAlignment="Center" Click="Statistics_Click"
                       ToolTip.Tip="查看本周 / 本月的任务完成情况统计" />
               <Button Classes="toolbar" Content="周期" VerticalAlignment="Center" Click="RecurringTask_Click"
@@ -1052,10 +781,8 @@
               <Button x:Name="AiButton" Classes="toolbar" Content="AI" VerticalAlignment="Center" Click="AiChat_Click"
                       ToolTip.Tip="AI 对话（自然语言增删改查任务）" />
               <Button Classes="toolbar" Content="设置" VerticalAlignment="Center" Click="Settings_Click" />
-              <!-- 锁定：只留锁形图标，不显示文字；锁住后随 .locked 态变红，含义靠 ToolTip 说明。
-                   用 Shapes.Path 而非 PathIcon：PathIcon 不支持 Stretch、按几何原始尺寸绘制会溢出。 -->
-              <Button x:Name="LockButton" Classes="toolbar" Width="28" Padding="0" VerticalAlignment="Center" Click="LockPosition_Click">
-                <Path x:Name="LockIcon" Width="13" Height="13" Stretch="Uniform"
+              <Button x:Name="LockButton" Classes="toolbar" Width="26" Padding="0" VerticalAlignment="Center" Click="LockPosition_Click">
+                <Path x:Name="LockIcon" Width="12" Height="12" Stretch="Uniform"
                       Fill="{Binding $parent[Button].Foreground}"
                       HorizontalAlignment="Center" VerticalAlignment="Center" />
               </Button>
@@ -1063,144 +790,39 @@
           </Grid>
         </Border>
 
-        <!-- ===== 主体：按 ViewMode 切换 =====
-             月 / 年视图：左侧日历 + 右侧任务面板（两者共用同一份面板实例）；
-             周视图：左侧竖排近 7 天日期格子 + 右侧任务面板（左右布局）。 -->
-        <Grid x:Name="NormalViewHost" Grid.Row="1">
-          <Grid.Transitions>
-            <Transitions>
-              <DoubleTransition Property="Opacity" Duration="0:0:0.18" Easing="CubicEaseOut" />
-            </Transitions>
-          </Grid.Transitions>
-
-          <!-- 周视图：左侧竖排近 7 天日期格子 + 右侧任务面板（左右布局）。
-               左列宽度**固定 132**（WeekScrollColumnWidth），不随窗口缩放变化：
-               调窗口大小时只有右侧「今日任务」面板跟着变宽变窄。
-               格子高度由宿主按「可用高度 ÷ 7」回填，7 格刚好铺满界面高度。
-               整列可上下滚动 —— 默认停在开头（最近 7 天），往下滚能看到后面日期的格子。 -->
-          <Grid IsVisible="{Binding IsWeekView}" Margin="8">
-            <Grid.ColumnDefinitions>
-              <!-- 左列 = 132 的格子宽度 + 10 的滚动条沟槽。
-                   沟槽必须**算进列宽**：滚动条是 ScrollViewer 模板的一部分、画在自己的右边缘，
-                   左列刚好 132 时那条滚动条就压在最右侧的日期格子上（用户反馈"压住我的格子，很丑"）。
-                   格子本身写死 Width=132 且 HorizontalAlignment=Left，所以列宽多出来的 10px
-                   只会让滚动条落进右侧的空白沟槽，格子宽度与位置都不受影响。 -->
-              <ColumnDefinition Width="142" />
-              <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-            <ScrollViewer x:Name="WeekScrollViewer" Grid.Column="0"
-                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
-                          ScrollChanged="WeekScroll_ScrollChanged">
-              <!-- 滚动条配色：默认的 Fluent 滑块在浅色主题下偏深、存在感过强。
-                   这里只覆盖**这一处**滚动条的滑块色（资源就近覆盖，不影响月/年视图），
-                   并调窄到 8px 让它更像"缝里的一条细指示"。 -->
-              <ScrollViewer.Resources>
-                <SolidColorBrush x:Key="ScrollBarThumbFill" Color="#3394A3B8" />
-                <SolidColorBrush x:Key="ScrollBarThumbFillPointerOver" Color="#6694A3B8" />
-                <SolidColorBrush x:Key="ScrollBarThumbFillPressed" Color="#8C7B8CA0" />
-                <SolidColorBrush x:Key="ScrollBarTrackFill" Color="Transparent" />
-                <SolidColorBrush x:Key="ScrollBarTrackFillPointerOver" Color="Transparent" />
-                <SolidColorBrush x:Key="ScrollBarTrackFillPressed" Color="Transparent" />
-                <SolidColorBrush x:Key="ScrollBarTrackStroke" Color="Transparent" />
-                <SolidColorBrush x:Key="ScrollBarTrackStrokePointerOver" Color="Transparent" />
-                <SolidColorBrush x:Key="ScrollBarTrackStrokePressed" Color="Transparent" />
-              </ScrollViewer.Resources>
-              <ItemsControl ItemsSource="{Binding VisibleDays}" ItemTemplate="{StaticResource WeekDayRowTemplate}" />
-            </ScrollViewer>
-            <!-- 右侧：任务面板占满剩余高度（内容多时内部自己滚动）。
-                 左边距 8 → 0：那 8px 现在由左列的滚动条沟槽占掉了，再加 8 会让缝隙翻倍。 -->
-            <ContentControl Grid.Column="1" Margin="0,0,0,0"
-                            Content="{Binding}"
-                            ContentTemplate="{StaticResource RightPanelTemplate}" />
-          </Grid>
-
-          <!-- 月视图 / 年视图：左侧日历 + 右侧任务面板 -->
-          <Grid IsVisible="{Binding IsMonthOrYearView}" ColumnDefinitions="*,216">
-          <Grid Grid.Column="0">
-          <!-- 月视图：连续月份时间轴 -->
-          <ScrollViewer x:Name="MonthScrollViewer"
-                        IsVisible="{Binding IsMonthView}"
+        <!-- ===== 主体：只保留月视图（连续滚动时间轴 + 右侧今日任务面板） ===== -->
+        <Grid x:Name="NormalViewHost" Grid.Row="1" ColumnDefinitions="*,216">
+          <ScrollViewer x:Name="MonthScrollViewer" Grid.Column="0"
                         ScrollChanged="MonthScroll_ScrollChanged"
                         VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-            <ItemsControl x:Name="MonthItemsControl" ItemsSource="{Binding TimelineMonths}" ItemTemplate="{StaticResource MonthBlockTemplate}" Margin="8" />
+            <ItemsControl x:Name="MonthItemsControl" ItemsSource="{Binding TimelineMonths}"
+                          ItemTemplate="{StaticResource MonthBlockTemplate}" Margin="6" />
           </ScrollViewer>
-
-          <!-- 年视图：12 个月三列排布 -->
-          <ScrollViewer x:Name="YearScrollViewer"
-                        IsVisible="{Binding IsYearView}"
-                        VerticalScrollBarVisibility="Auto">
-            <ItemsControl x:Name="YearItemsControl" ItemsSource="{Binding YearMonths}" ItemTemplate="{StaticResource YearMonthTemplate}" Margin="8">
-              <ItemsControl.ItemsPanel>
-                <ItemsPanelTemplate>
-                  <UniformGrid Columns="3" />
-                </ItemsPanelTemplate>
-              </ItemsControl.ItemsPanel>
-            </ItemsControl>
-          </ScrollViewer>
-          </Grid>
-          <!-- 月 / 年视图的右侧任务面板（两者共用同一份；周视图用的是自己那份，在下面） -->
-          <ContentControl Grid.Column="1" Margin="0,8,8,8"
+          <ContentControl Grid.Column="1" Margin="0,6,6,6"
                           Content="{Binding}"
                           ContentTemplate="{StaticResource RightPanelTemplate}" />
-          </Grid>
-
-          <!-- 任务视图：没有日历格子，整个主区就是任务面板；宽屏下居中限宽，避免行宽过长难读。
-               切换时由 SwitchView 做一次淡入（见容器上的 Opacity 过渡）。 -->
-          <Grid x:Name="TaskViewHost" IsVisible="{Binding IsTaskView}">
-            <Grid.Transitions>
-              <Transitions>
-                <DoubleTransition Property="Opacity" Duration="0:0:0.2" Easing="CubicEaseOut" />
-              </Transitions>
-            </Grid.Transitions>
-            <ContentControl Margin="8"
-                            HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
-                            MaxWidth="580"
-                            Content="{Binding}"
-                            ContentTemplate="{StaticResource RightPanelTemplate}" />
-          </Grid>
         </Grid>
 
-        <!-- ===== 窄窗视图：窗口窄到放不下日历格子时，整个主体只剩「今日任务」这一块 =====
-             与 WPF 宿主 MicaAgenda.App 的 NarrowTaskOnlyView 同一行为：顶栏的视图切换 /
-             背景 / 透明度一起收起（否则按了按钮画面没反应，反而更迷惑）。 -->
+        <!-- ===== 窄窗响应式：放不下日历格子时，主体只剩「今日任务」 ===== -->
         <ContentControl x:Name="NarrowTaskOnlyView" Grid.Row="1" IsVisible="False"
                         HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
-                        Margin="8,8,8,8"
+                        Margin="6"
                         Content="{Binding}"
-                        ContentTemplate="{StaticResource RightPanelTemplate}">
-          <ContentControl.Transitions>
-            <Transitions>
-              <DoubleTransition Property="Opacity" Duration="0:0:0.18" Easing="CubicEaseOut" />
-            </Transitions>
-          </ContentControl.Transitions>
-        </ContentControl>
+                        ContentTemplate="{StaticResource RightPanelTemplate}" />
 
-        <!-- ===== AI 迷你对话覆盖层 =====
-             不用 Popup（独立窗口拿不到键盘焦点，输入框打不进字），而是窗口内覆盖层：
-             - AiBackdrop：透明背板盖住整窗，点击即关闭（AiBackdrop_PointerPressed）；
-             - AiPanel：浮在右上角（顶栏下方），普通控件、键盘焦点正常。
-             点击 AI 按钮切开关（AiChat_Click → SetAiPanelOpen）。 -->
+        <!-- AI 迷你对话覆盖层 -->
         <Border x:Name="AiBackdrop" Grid.RowSpan="2" Background="#01000000"
                 IsVisible="False" ZIndex="90"
                 PointerPressed="AiBackdrop_PointerPressed" />
         <ctl:AiChatPanel x:Name="AiPanel" Grid.Row="1"
                          HorizontalAlignment="Right" VerticalAlignment="Top"
-                         Margin="0,8,8,0" ZIndex="100" IsVisible="False" />
-        </Grid>
-        <!-- ===== 纹理层（仅「米色纹理」这类主题启用）=====
-             按 Panel 的**最后一个孩子**放：同级里后声明的画在上面，所以它盖在内容之上。
-             这一点是刻意的 —— 纹理铺在内容**下面**时，只有格子和面板之间的缝隙能看到它，
-             用户的反馈正是"感觉纹理还不够"：他想要的是**整张纸**，而不是"背景里有纹理"。
-             真实的纸张颗粒本来就浮在印刷内容之上，这也是它看起来像纸的原因。
-             IsHitTestVisible=False 是关键 —— 这层铺满全窗，若参与命中测试，
-             拖动窗口、点格子这些操作会全部被它吃掉。 -->
-        <Rectangle x:Name="TextureLayer" IsHitTestVisible="False" IsVisible="False" />
-      </Panel>
+                         Margin="0,6,6,0" ZIndex="100" IsVisible="False" />
+      </Grid>
     </Border>
 
     <!-- ===== 边缘 / 角落缩放热区 =====
          窗口是 SystemDecorations=None 的无边框窗体，系统不再提供"拖边缘缩放"。
-         外壳 Border 的圆角（22px）会把四个角落排除在命中范围之外 —— 角落处指针落不到 Shell 上，
+         外壳 Border 的圆角（10px）会把四个角落排除在命中范围之外 —— 角落处指针落不到 Shell 上，
          PointerPressed/PointerMoved 都不会触发，于是右下角既没有斜向光标、也拖不动。
          这里用四条不可见（alpha=1，肉眼无差）的矩形条补出整圈热区，盖在圆角外壳之上：
          四个角落虽然视觉上是圆的，但仍然能拿到指针事件，斜着拖也能缩放。 -->

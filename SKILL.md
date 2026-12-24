@@ -38,9 +38,10 @@ desktop_todo_Calendar 是一个 Windows 桌面日历/任务管理程序，内置
 
 ## 2. 连接信息
 
-- 端点地址：`http://localhost:17804/mcp`
+- 端点地址：`http://<组网或局域网 IP>:17804/mcp`（监听 `0.0.0.0`，支持本机、局域网、EasyTier / Tailscale / ZeroTier 等组网地址）
 - 传输方式：Streamable HTTP（HTTP + JSON-RPC 2.0）
 - 方法：客户端调用统一使用 `POST`
+- 设置面板可勾选多个本机地址（组网优先），「复制 MCP 配置 JSON」会为每个地址生成一个条目，客户端可按当前所在网络选用。
 
 ### 推荐 MCP 配置
 
@@ -48,8 +49,8 @@ desktop_todo_Calendar 是一个 Windows 桌面日历/任务管理程序，内置
 {
   "mcpServers": {
     "desktop_todo_Calendar": {
-      "type": "streamable-http",
-      "url": "http://localhost:17804/mcp",
+      "type": "http",
+      "url": "http://<组网或局域网 IP>:17804/mcp",
       "headers": {
         "Authorization": "Bearer YOUR_TOKEN_HERE"
       }
@@ -72,7 +73,8 @@ Authorization: Bearer YOUR_TOKEN_HERE
 X-Auth-Token: YOUR_TOKEN_HERE
 ```
 
-令牌错误或缺失返回 HTTP `401`。来自非本机网页的跨源请求可能返回 HTTP `403`。
+令牌错误或缺失返回 HTTP `401`。无 Token 的非本机跨源网页请求返回 HTTP `403`；带有效 Token 时允许组网内网页客户端调用。
+MCP 使用独立口令（设置面板「MCP 访问 Token」），留空时沿用 HTTP API Token，无需管理员 `netsh http add urlacl`。
 
 ## 3. MCP 生命周期与协议方法
 
@@ -177,6 +179,30 @@ X-Auth-Token: YOUR_TOKEN_HERE
 | complete_task | 标记任务已完成 |
 | uncomplete_task | 取消任务完成状态 |
 | batch_tasks | 批量执行多种操作 |
+| get_task_stats | 统计区间内任务总数 / 完成率 / 逾期数，并给出按日分布 |
+| daily_briefing | 今日简报：今天任务 + 逾期未完成 + 明天预览 + 汇总数字 |
+| move_overdue_tasks | 把某天之前未完成的任务整体改期到目标日期（默认今天） |
+| ai_chat | 用自然语言让 AI 调工具完成任务，可用 sessionId 保留多轮上下文 |
+| get_notification_settings | 查看当前提醒 / 推送 / 报告设置（webhook 脱敏显示） |
+| update_notification_settings | 修改飞书 / 企微 webhook、每日汇总提醒时间、逾期预警、定时报告周期与渠道 |
+| send_push_message | 立即向已配置的飞书 / 企业微信 webhook 推送一条自定义消息 |
+| get_app_status | 查看版本 / API / MCP 地址 / 模型等应用状态 |
+| get_backup_settings / update_backup_settings | 查看 / 修改备份时间与 WebDAV 配置 |
+| list_webdav_backups / import_webdav_backup | 列出 WebDAV 远端备份并导入（合并 / 覆盖） |
+| get_ai_settings / update_ai_settings | 查看 / 修改 AI 模型、温度、思考模式等 |
+| update_desktop_settings | 锁定 / 解锁窗口位置、开机自启（Windows） |
+| refresh_holidays | 立即刷新节假日数据 |
+| delete_all_tasks | 清空全部任务（需 confirm=true） |
+| get_app_status | 查看版本 / API / MCP 地址 / 模型等应用状态 |
+| get_backup_settings / update_backup_settings | 查看 / 修改备份时间与 WebDAV 配置 |
+| list_webdav_backups / import_webdav_backup | 列出 WebDAV 远端备份并导入（合并 / 覆盖） |
+| get_ai_settings / update_ai_settings | 查看 / 修改 AI 模型、温度、思考模式等 |
+| update_desktop_settings | 锁定 / 解锁窗口位置、开机自启（Windows） |
+| refresh_holidays | 立即刷新节假日数据 |
+| delete_all_tasks | 清空全部任务（需 confirm=true） |
+| get_notification_settings | 查看当前提醒 / 推送 / 报告设置（webhook 脱敏显示） |
+| update_notification_settings | 修改飞书 / 企微 webhook、每日汇总提醒时间、逾期预警、定时报告周期与渠道 |
+| send_push_message | 立即向已配置的飞书 / 企业微信 webhook 推送一条自定义消息 |
 
 ## 7. 工具详细说明
 

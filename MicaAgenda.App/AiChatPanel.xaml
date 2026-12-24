@@ -22,7 +22,7 @@
             <Button Grid.Column="1" Content="日志" Click="OpenLog_Click" FontSize="10.5" Padding="8,2"
                     Background="#F5F7FA" BorderBrush="#E2E6EB" BorderThickness="1"
                     Foreground="#374151" Cursor="Hand"
-                    ToolTip="查看最近 7 天的 AI 对话日志（自动清理更早的）" />
+                    ToolTip="查看当前对话的 AI 日志（新开对话时自动清空）" />
         </Grid>
 
         <Grid DockPanel.Dock="Bottom" Margin="0,8,0,0">

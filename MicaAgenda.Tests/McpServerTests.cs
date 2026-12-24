@@ -184,17 +184,20 @@ public sealed class McpServerTests
     [Fact]
     public void UpdateTask_ChangingDateResetsFiredMarks()
     {
-        var added = Call("add_task", """
-        {"title":"t","date":"2026-09-20","reminders":["到时提醒"]}
+        // 用相对未来日期，避免写死日期随真实时钟漂移后被 SuppressMissedLeadReminders 判为过期。
+        var oldDate = DateOnly.FromDateTime(DateTime.Now).AddDays(2);
+        var newDate = oldDate.AddDays(5);
+        var added = Call("add_task", $$"""
+        {"title":"t","date":"{{oldDate:yyyy-MM-dd}}","reminders":["到时提醒"]}
         """);
         var id = added.GetProperty("id").GetString()!;
         var stored = _data.Tasks.Single();
         stored.MarkReminderSent(0, DateTimeOffset.Now);
 
-        _mcp.InvokeToolForTest("update_task", $$"""{"id":"{{id}}","date":"2026-09-25"}""");
+        _mcp.InvokeToolForTest("update_task", $$"""{"id":"{{id}}","date":"{{newDate:yyyy-MM-dd}}"}""");
 
         Assert.False(stored.IsReminderFired(0));
-        Assert.Equal(new DateOnly(2026, 9, 25), stored.Date);
+        Assert.Equal(newDate, stored.Date);
     }
 
     [Fact]

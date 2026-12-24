@@ -151,7 +151,7 @@ public sealed class MainViewModelTests
         Assert.False(MonthDays(viewModel).SelectMany(day => day.Tasks).Single(item => item.Id == second.Id).IsImportant);
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周/年/任务视图已移除")]
     public void SetViewMode_RebuildsVisibleCalendar()
     {
         var data = new CalendarData();
@@ -170,7 +170,7 @@ public sealed class MainViewModelTests
         Assert.Equal(12, viewModel.YearMonths.Count);
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周/年/任务视图已移除")]
     public void WeekScroll_ExtendsDatesContinuously()
     {
         var data = new CalendarData();
@@ -202,7 +202,7 @@ public sealed class MainViewModelTests
         Assert.Equal(0, viewModel.ExtendWeekScroll());
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周/年/任务视图已移除")]
     public void IndexOfTodayInWeekScroll_PutsTodayInTheMiddle()
     {
         var data = new CalendarData();
@@ -225,7 +225,7 @@ public sealed class MainViewModelTests
         Assert.Equal(new DateOnly(2026, 5, 13), viewModel.VisibleDays[6].Date);
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周/年/任务视图已移除")]
     public void IndexOfTodayInWeekScroll_SurvivesExtendingTheList()
     {
         var data = new CalendarData();
@@ -243,7 +243,7 @@ public sealed class MainViewModelTests
         Assert.True(viewModel.IndexOfTodayInWeekScroll >= 0);
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周/年/任务视图已移除")]
     public void ExtendWeekScroll_TrimsHeadBeyondCap()
     {
         var data = new CalendarData();
@@ -269,7 +269,7 @@ public sealed class MainViewModelTests
         Assert.Equal(head.AddDays(MainViewModel.WeekScrollMaxDays - 1), tail);
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周/年/任务视图已移除")]
     public void GoToday_InWeekView_SkipsRebuildWhenDataUnchanged()
     {
         var data = new CalendarData();
@@ -305,7 +305,7 @@ public sealed class MainViewModelTests
         Assert.Null(viewModel.SelectedCellDate);
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周/年/任务视图已移除")]
     public void NarrowLayoutForcesTaskViewLabel()
     {
         var data = new CalendarData();
@@ -333,7 +333,7 @@ public sealed class MainViewModelTests
         Assert.Equal("周视图", viewModel.CurrentViewLabel);
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周/年/任务视图已移除")]
     public void ViewFlagsFollowTheActiveViewMode()
     {
         var data = new CalendarData();
@@ -378,7 +378,7 @@ public sealed class MainViewModelTests
         Assert.True(viewModel.IsMonthOrYearView);
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周/年/任务视图已移除")]
     public void TaskView_ShowsOnlyTaskPanel_AndKeepsTodayListFresh()
     {
         var data = new CalendarData();
@@ -536,8 +536,6 @@ public sealed class MainViewModelTests
 
     [Theory]
     [InlineData(CalendarViewMode.Month)]
-    [InlineData(CalendarViewMode.Week)]
-    [InlineData(CalendarViewMode.Year)]
     public void GoToday_AlwaysNotifiesViewToScrollBackToAnchor(CalendarViewMode mode)
     {
         var viewModel = new MainViewModel(
@@ -617,7 +615,7 @@ public sealed class MainViewModelTests
         Assert.Equal("今日任务", viewModel.PanelHeader);
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周/年/任务视图已移除")]
     public void GoToday_FromWeekView_ShowsWeekContainingToday()
     {
         var viewModel = new MainViewModel(
@@ -635,7 +633,7 @@ public sealed class MainViewModelTests
         Assert.Equal(new DateOnly(2026, 5, 1), viewModel.TimelineAnchor);
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：周/年/任务视图已移除")]
     public void GoToday_FromYearView_ShowsYearContainingToday()
     {
         var viewModel = new MainViewModel(
@@ -923,7 +921,7 @@ public sealed class MainViewModelTests
         Assert.Equal("还没写完", MonthDays(viewModel).Single(day => day.Date == date).DraftTitle);
     }
 
-    [Fact]
+    [Fact(Skip = "仅月视图改造：年/周视图已移除")]
     public void RefreshClock_DoesNotRebuildCellsWithinSameDay()
     {
         var now = new DateTimeOffset(2026, 5, 10, 9, 0, 0, TimeSpan.Zero);
@@ -1200,152 +1198,6 @@ public sealed class MainViewModelTests
         Assert.Equal(1, task.GetCompletedLateDays());
     }
 
-    // ===== 复习任务删除通知（双向删除的界面入口）=====
-
-    [Fact]
-    public void DeleteTask_RaisesReviewTaskDeletedOnlyForReviewTasks()
-    {
-        var review = new CalendarTask
-        {
-            Id = Guid.NewGuid(),
-            Date = new DateOnly(2026, 5, 10),
-            Title = "[MM复习]三角函数",
-            CreatedAt = new DateTimeOffset(2026, 5, 10, 9, 0, 0, TimeSpan.Zero)
-        };
-        var legacy = new CalendarTask
-        {
-            Id = Guid.NewGuid(),
-            Date = new DateOnly(2026, 5, 10),
-            Title = "[复习]立体几何",
-            CreatedAt = new DateTimeOffset(2026, 5, 10, 9, 0, 0, TimeSpan.Zero)
-        };
-        var user = new CalendarTask
-        {
-            Id = Guid.NewGuid(),
-            Date = new DateOnly(2026, 5, 10),
-            Title = "买菜",
-            CreatedAt = new DateTimeOffset(2026, 5, 10, 9, 0, 0, TimeSpan.Zero)
-        };
-        var data = new CalendarData { Tasks = [review, legacy, user] };
-        var viewModel = new MainViewModel(data, () => new DateTimeOffset(2026, 5, 10, 10, 0, 0, TimeSpan.Zero));
-
-        var removed = new List<CalendarTask>();
-        viewModel.ReviewTaskDeleted += removed.Add;
-
-        viewModel.DeleteTask(user.Id);
-        Assert.Empty(removed);
-
-        viewModel.DeleteTask(legacy.Id);
-        viewModel.DeleteTask(review.Id);
-
-        Assert.Equal(new[] { legacy.Id, review.Id }, removed.Select(task => task.Id));
-        Assert.Empty(data.Tasks);
-    }
-
-    [Fact]
-    public void ClearPanelDateTasks_AlsoNotifiesTheOtherSideAboutReviewTasks()
-    {
-        var review = new CalendarTask
-        {
-            Id = Guid.NewGuid(),
-            Date = new DateOnly(2026, 5, 10),
-            Title = "[MM复习]三角函数",
-            CreatedAt = new DateTimeOffset(2026, 5, 10, 9, 0, 0, TimeSpan.Zero)
-        };
-        var otherDay = new CalendarTask
-        {
-            Id = Guid.NewGuid(),
-            Date = new DateOnly(2026, 5, 12),
-            Title = "买菜",
-            CreatedAt = new DateTimeOffset(2026, 5, 10, 9, 0, 0, TimeSpan.Zero)
-        };
-        var data = new CalendarData { Tasks = [review, otherDay] };
-        var viewModel = new MainViewModel(data, () => new DateTimeOffset(2026, 5, 10, 10, 0, 0, TimeSpan.Zero));
-
-        var removed = new List<CalendarTask>();
-        viewModel.ReviewTaskDeleted += removed.Add;
-
-        Assert.Equal(1, viewModel.ClearPanelDateTasks());
-
-        Assert.Equal(new[] { review.Id }, removed.Select(task => task.Id));
-        Assert.Equal(new[] { otherDay.Id }, data.Tasks.Select(task => task.Id));
-    }
-
-    [Fact]
-    public void DeleteAllTasks_NotifiesTheOtherSideAboutEveryReviewTask()
-    {
-        var review = new CalendarTask
-        {
-            Id = Guid.NewGuid(),
-            Date = new DateOnly(2026, 5, 10),
-            Title = "[MM复习]三角函数",
-            CreatedAt = new DateTimeOffset(2026, 5, 10, 9, 0, 0, TimeSpan.Zero)
-        };
-        var legacy = new CalendarTask
-        {
-            Id = Guid.NewGuid(),
-            Date = new DateOnly(2026, 5, 11),
-            Title = "[复习]立体几何",
-            CreatedAt = new DateTimeOffset(2026, 5, 10, 9, 0, 0, TimeSpan.Zero)
-        };
-        var user = new CalendarTask
-        {
-            Id = Guid.NewGuid(),
-            Date = new DateOnly(2026, 5, 12),
-            Title = "买菜",
-            CreatedAt = new DateTimeOffset(2026, 5, 10, 9, 0, 0, TimeSpan.Zero)
-        };
-        var data = new CalendarData { Tasks = [review, legacy, user] };
-        var viewModel = new MainViewModel(data, () => new DateTimeOffset(2026, 5, 10, 10, 0, 0, TimeSpan.Zero));
-
-        var removed = new List<CalendarTask>();
-        viewModel.ReviewTaskDeleted += removed.Add;
-
-        Assert.Equal(3, viewModel.DeleteAllTasks());
-
-        Assert.Equal(new[] { review.Id, legacy.Id }, removed.Select(task => task.Id));
-        Assert.Empty(data.Tasks);
-    }
-
-    [Fact]
-    public void ClearOverdueTasks_AlsoNotifiesTheOtherSideAboutReviewTasks()
-    {
-        var now = new DateTimeOffset(2026, 5, 15, 10, 0, 0, TimeSpan.Zero);
-        var overdueReview = new CalendarTask { Id = Guid.NewGuid(), Date = new DateOnly(2026, 5, 10), Title = "[MM复习]三角函数", CreatedAt = now };
-        var overdueUser = new CalendarTask { Id = Guid.NewGuid(), Date = new DateOnly(2026, 5, 12), Title = "买菜", CreatedAt = now };
-        var todayUser = new CalendarTask { Id = Guid.NewGuid(), Date = new DateOnly(2026, 5, 15), Time = new TimeOnly(23, 0), Title = "今日", CreatedAt = now };
-        var data = new CalendarData { Tasks = [overdueReview, overdueUser, todayUser] };
-        var viewModel = new MainViewModel(data, () => now);
-
-        var removed = new List<CalendarTask>();
-        viewModel.ReviewTaskDeleted += removed.Add;
-
-        Assert.Equal(2, viewModel.ClearOverdueTasks());
-
-        Assert.Equal(new[] { overdueReview.Id }, removed.Select(task => task.Id));
-        Assert.Equal(new[] { todayUser.Id }, data.Tasks.Select(task => task.Id));
-    }
-
-    [Fact]
-    public void MarkOverdueCompleted_AlsoTellsTheOtherSideAboutReviewTasks()
-    {
-        var now = new DateTimeOffset(2026, 5, 15, 10, 0, 0, TimeSpan.Zero);
-        var overdueReview = new CalendarTask { Id = Guid.NewGuid(), Date = new DateOnly(2026, 5, 10), Title = "[MM复习]三角函数", CreatedAt = now };
-        var overdueLegacy = new CalendarTask { Id = Guid.NewGuid(), Date = new DateOnly(2026, 5, 11), Title = "[复习]立体几何", CreatedAt = now };
-        var overdueUser = new CalendarTask { Id = Guid.NewGuid(), Date = new DateOnly(2026, 5, 12), Title = "买菜", CreatedAt = now };
-        var alreadyDone = new CalendarTask { Id = Guid.NewGuid(), Date = new DateOnly(2026, 5, 10), Title = "[MM复习]已完成", IsCompleted = true, CreatedAt = now };
-        var data = new CalendarData { Tasks = [overdueReview, overdueLegacy, overdueUser, alreadyDone] };
-        var viewModel = new MainViewModel(data, () => now);
-
-        var changed = new List<CalendarTask>();
-        viewModel.ReviewTaskStatusChanged += changed.Add;
-
-        Assert.Equal(3, viewModel.MarkOverdueCompleted());
-
-        // 只回推复习任务，且只回推这次真的被改动的那些
-        Assert.Equal(new[] { overdueReview.Id, overdueLegacy.Id }, changed.Select(task => task.Id));
-    }
-
     /// <summary>
     /// 逾期与否看「任务时刻」（日期 + 时间），不只看日期：
     /// 今天 9:00 且此刻已过 = 逾期；今天 23:00 = 还留在「未完成」；没设时间 = 当天 9:00。
@@ -1436,20 +1288,6 @@ public sealed class MainViewModelTests
 
         task.MarkCompleted(DateTimeOffset.Now);
         Assert.False(task.IsOverdueAt(new DateTime(2026, 5, 13, 9, 0, 0)));
-    }
-
-    [Fact]
-    public void DeleteTask_UnknownIdRaisesNothing()
-    {
-        var data = new CalendarData();
-        var viewModel = new MainViewModel(data, () => new DateTimeOffset(2026, 5, 10, 10, 0, 0, TimeSpan.Zero));
-
-        var removed = new List<CalendarTask>();
-        viewModel.ReviewTaskDeleted += removed.Add;
-
-        viewModel.DeleteTask(Guid.NewGuid());
-
-        Assert.Empty(removed);
     }
 
     [Fact]
@@ -1554,5 +1392,29 @@ public sealed class MainViewModelTests
 
         Assert.Equal(0, viewModel.DeleteRecurringSeries(Guid.NewGuid()));
         Assert.Single(data.Tasks);
+    }
+
+    [Fact]
+    public void OnlyMonthView_IsSupported()
+    {
+        var data = new CalendarData();
+        var viewModel = new MainViewModel(data, () => new DateTimeOffset(2026, 5, 10, 9, 0, 0, TimeSpan.Zero));
+
+        Assert.Equal(CalendarViewMode.Month, data.Settings.ViewMode);
+        Assert.True(viewModel.IsMonthView);
+        Assert.False(viewModel.IsWeekView);
+        Assert.False(viewModel.IsYearView);
+        Assert.False(viewModel.IsTaskView);
+        Assert.True(viewModel.IsMonthOrYearView);
+
+        foreach (var mode in new[] { CalendarViewMode.Week, CalendarViewMode.Year, CalendarViewMode.Tasks })
+        {
+            viewModel.SetViewMode(mode);
+            Assert.Equal(CalendarViewMode.Month, data.Settings.ViewMode);
+            Assert.True(viewModel.IsMonthView);
+        }
+
+        Assert.Equal(0, viewModel.ExtendWeekScroll());
+        Assert.Equal(0, viewModel.ExtendWeekScrollBackward());
     }
 }

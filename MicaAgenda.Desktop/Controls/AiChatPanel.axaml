@@ -3,7 +3,7 @@
              x:Class="MicaAgenda.Desktop.Controls.AiChatPanel"
              Width="300"
              x:CompileBindings="False">
-  <!-- 迷你 AI 对话卡片：输入框在底部（回车发送），反馈内容在上方滚动区。
+  <!-- 迷你 AI 对话卡片：输入框在底部（回车发送，Shift+回车换行），反馈内容在上方滚动区。
        配色与设置页卡片一致（白底 + 浅边框 + 蓝色强调），贴合应用浅色主题。
 
        整卡片固定白底，所以内部控件必须钉死浅色主题：主窗口在「磨砂深色 / 石墨」两种背景模式下
@@ -16,26 +16,45 @@
           CornerRadius="12" Padding="10"
           BoxShadow="0 6 20 0 #20000000">
     <DockPanel>
-      <!-- 顶行：标题 + 日志入口（点击弹出日志查看窗） -->
-      <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="0,0,0,8">
+      <!-- 顶行：标题 + 清空 + 日志入口 -->
+      <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto,Auto" Margin="0,0,0,8">
         <TextBlock Text="AI 助手" FontSize="11.5" FontWeight="SemiBold" Foreground="#111827" VerticalAlignment="Center" />
-        <Button Grid.Column="1" Content="日志" Click="OpenLog_Click" FontSize="10" Padding="7,2"
+        <Button x:Name="ClearButton" Grid.Column="1" Content="＋" Click="NewChat_Click" FontSize="14" Padding="8,0"
+                CornerRadius="6" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1"
+                Foreground="#1D4ED8" FontWeight="SemiBold" Cursor="Hand" Margin="0,0,6,0"
+                ToolTip.Tip="新对话：清空当前历史记录，开始一个新话题" />
+        <Button Grid.Column="2" Content="日志" Click="OpenLog_Click" FontSize="10" Padding="7,2"
                 CornerRadius="6" Background="#F5F7FA" BorderBrush="#E2E6EB" BorderThickness="1"
                 Foreground="#374151" Cursor="Hand"
-                ToolTip.Tip="查看最近 7 天的 AI 对话日志（自动清理更早的）" />
+                ToolTip.Tip="查看当前对话的 AI 日志（新开对话时自动清空）" />
       </Grid>
+
+      <!-- 快捷指令：点一下直接发送，降低「不知道能做什么」的门槛 -->
+      <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+        <Button Content="今天有什么安排" Tag="今天有什么安排？" Click="QuickChip_Click" FontSize="10" Padding="7,3"
+                CornerRadius="10" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1"
+                Foreground="#1D4ED8" Cursor="Hand" Margin="0,0,5,4" />
+        <Button Content="本周完成情况" Tag="本周任务完成情况怎么样？" Click="QuickChip_Click" FontSize="10" Padding="7,3"
+                CornerRadius="10" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1"
+                Foreground="#1D4ED8" Cursor="Hand" Margin="0,0,5,4" />
+        <Button Content="把逾期的挪到今天" Tag="把之前没做完的逾期任务都挪到今天。" Click="QuickChip_Click" FontSize="10" Padding="7,3"
+                CornerRadius="10" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1"
+                Foreground="#1D4ED8" Cursor="Hand" Margin="0,0,5,4" />
+      </WrapPanel>
 
       <!-- 底部输入区 -->
       <Grid DockPanel.Dock="Bottom" ColumnDefinitions="*,Auto" Margin="0,8,0,0">
         <TextBox x:Name="InputBox" Grid.Column="0"
-                 PlaceholderText="问 AI，回车发送…"
+                 PlaceholderText="问 AI，回车发送，Shift+回车换行…"
                  Padding="8,5" CornerRadius="8" FontSize="11"
                  Background="#F5F7FA" BorderBrush="#E2E6EB" BorderThickness="1"
+                 AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="72"
                  VerticalContentAlignment="Center"
                  KeyDown="InputBox_KeyDown" />
         <Button x:Name="SendButton" Grid.Column="1" Content="发送" Margin="8,0,0,0"
                 Padding="12,5" CornerRadius="8" FontSize="11"
                 Background="#2563EB" Foreground="#FFFFFF" BorderThickness="0" FontWeight="SemiBold"
+                VerticalAlignment="Bottom"
                 Click="Send_Click" />
       </Grid>
 

@@ -1,6 +1,6 @@
 # desktop_todo_Calendar
 
-一个基于 .NET 9 的桌面日历 / 待办任务工具，支持 Mica 风格玻璃主题、中国节假日、桌面嵌入，以及面向 AI 客户端的 MCP Server 和 HTTP API。
+一个基于 .NET 9 的桌面日历 / 待办任务工具，采用与捉羊便签一致的真正桌面层与 6 套纸片主题、仅保留月视图，支持中国节假日，以及面向本机 / 局域网 / 组网 AI 客户端的 MCP Server 和 HTTP API。
 
 > 界面有两套宿主：跨平台宿主 `MicaAgenda.Desktop`（Avalonia，Windows / macOS / Linux，Windows 安装包打的就是它）与 `MicaAgenda.App`（WPF，仅 Windows）。两者共用 `MicaAgenda.Core` 的数据层与服务层。
 
@@ -15,14 +15,16 @@
 
 - MCP Server（Model Context Protocol）集成
 - HTTP REST API
-- 15 种背景主题（含 4 种暖色调与 1 种带纸感颗粒的「米色纹理」）
+- 与捉羊便签一致的 6 套纸片主题（米黄 / 纯白 / 薄荷 / 天蓝 / 樱粉 / 石墨）
 - 中国节假日联网刷新与本地缓存
-- 桌面嵌入 / 置底
-- 定时提醒（每日汇总含逾期欠账 + 任务到点提醒 + 跨日前逾期预警）、自动备份
+- 真正的桌面层（`SetParent` 到桌面宿主，贴在壁纸之上、普通窗口之下）
+- 定时提醒（每日汇总含逾期欠账 + 任务到点提醒 + 跨日前逾期预警）、本地 + WebDAV 自动备份
+- 内置 AI 助手（OpenAI 兼容接口，支持 function calling、思考模式开关、温度调节、外部 MCP 工具接入）
 - 系统托盘常驻
-- DWM Mica / Acrylic 窗口效果
+- 纸片卡片 + 10px 透明边 + 悬停动作区（与捉羊便签一致的界面语言）
 - 窄窗口响应式布局
-- 年视图今日高亮与“今天”定位
+- 月视图今日高亮与“今天”定位
+- 支持局域网 / 组网（EasyTier / Tailscale / ZeroTier 等）的多地址 MCP 配置
 
 ## 在线演示
 
@@ -36,11 +38,7 @@ https://bubu-lzy.github.io/desktop_todo_Calendar/
 
 ### 日历视图
 
-| 视图 | 说明 |
-|---|---|
-| 月视图 | 连续滚动时间轴，支持跨月扩展 |
-| 周视图 | 左侧竖排近 7 天日期小格子（与月视图格子同体量，148dp 宽）+ 右侧任务面板（今日任务与本周完成情况） |
-| 年视图 | 12 个月任务密度总览，支持今日高亮与滚动定位 |
+只保留月视图（连续滚动时间轴，支持跨月扩展 + 右侧今日任务面板），不再提供周视图 / 年视图 / 任务视图。
 
 ### 任务管理
 
@@ -55,10 +53,10 @@ https://bubu-lzy.github.io/desktop_todo_Calendar/
 
 ### 背景与界面
 
-- 8 种主题：无背景、白雾、灰雾、暗色磨砂、蓝色亚克力、薄荷玻璃、纸感浅白、石墨深色
-- 透明度可调
-- 无边框圆角窗口
-- 桌面嵌入模式，可保持在其他普通窗口之下
+- 6 套与捉羊便签一致的主题：米黄、纯白、薄荷、天蓝、樱粉、石墨
+- 纸片不透明度可调（0.35 ~ 1.0）
+- 10px 透明边 + 10px 圆角纸片卡片 + 悬停动作区
+- **只支持真正的桌面层**：作为桌面宿主（带 `SHELLDLL_DefView` 的 WorkerW / Progman）的子窗口，贴在壁纸之上、普通窗口之下，按 Win+D 跟着桌面一起显示；没有置顶或其他层级，点击不会浮起
 
 ### 中国节假日
 
@@ -73,8 +71,18 @@ https://bubu-lzy.github.io/desktop_todo_Calendar/
 - 开机自启
 - 锁定窗口位置
 - 导入 / 导出 JSON
-- 自动备份
+- 自动备份：每天到点导出全年任务 JSON 到本地，并自动上传到 WebDAV；可在设置里拉取远端备份列表，一键合并导入或覆盖恢复
 - 定时提醒：每日汇总（含逾期欠账）+ 逐条任务的到点提醒 + 跨日前的逾期预警
+
+### AI 助手
+
+- 顶栏 AI 按钮打开桌面 AI 对话面板，走 OpenAI 兼容接口的 function calling，直接增删改查任务、管理周期任务、统计复盘、发送报告与备份
+- 内置洞察工具：`get_task_stats`（完成率 / 按日分布）、`daily_briefing`（今日任务 + 逾期欠账 + 明日预览）、`move_overdue_tasks`（一键把逾期未完成挪到今天）
+- 可直接让 AI 配置推送：`get_notification_settings` / `update_notification_settings`（设置飞书 / 企微 webhook、每天几点汇总提醒、逾期预警、周报 / 月报）与 `send_push_message`（立即推一条消息）；还可查应用状态与 MCP 地址（`get_app_status`）、配 WebDAV 备份与拉取恢复（`update_backup_settings` / `list_webdav_backups` / `import_webdav_backup`）、换模型/温度/思考（`update_ai_settings`）、锁窗口/开机自启（`update_desktop_settings`）、刷新节假日、清空全部任务（需确认）
+- **思考模式默认关闭**：设置里可开启（向模型传递 `reasoning_effort` / `enable_thinking` / `thinking`），并可调整采样温度（0~2，默认 0.7）
+- **外部 MCP 工具接入**：在设置里添加其他 MCP 服务（http / stdio），AI 会以 MCP 客户端身份自动发现工具，自行选择工具并填写参数去获取外部数据（搜索、网页、文件、数据库等）；支持直接粘贴标准 `mcpServers` 配置 JSON 一键导入（自动识别 command/args/env 与 url/headers）
+- 对话面板：回车发送 / Shift+回车换行、等待期间显示工具进度、可随时「停止」、右上角「＋」新开对话（清空历史）
+- 模型调用带自动重试（429 / 5xx / 瞬时网络错误）、重复工具调用保护、超长结果截断、历史消息裁剪
 
 ## 下载
 
@@ -84,15 +92,12 @@ https://bubu-lzy.github.io/desktop_todo_Calendar/
 
 | 平台 | 文件 |
 |---|---|
-| Windows | `desktop_todo_Calendar-Setup-5.2.14.exe` |
-| macOS (Apple Silicon) | `desktop_todo_Calendar-5.2.14-arm64.dmg` / `.zip` |
-| macOS (Intel) | `desktop_todo_Calendar-5.2.14-x64.dmg` / `.zip` |
-| Linux | `desktop_todo_Calendar-5.2.14-x64.AppImage`、`desktop_todo_Calendar_5.2.14_amd64.deb` |
-| 源码 | `desktop_todo_Calendar-Source-5.2.14.zip` |
+| Windows | `desktop_todo_Calendar-Setup-6.0.0.exe` |
+| 源码 | `desktop_todo_Calendar-Source-6.0.0.zip` |
 
 Windows 安装包打包的是跨平台宿主 `MicaAgenda.Desktop.exe`（Avalonia），不是仅 Windows 的 WPF 宿主。
 
-发布包为自包含版本，无需额外安装 .NET 运行时。未签名，首次运行 mac 需 `xattr -dr com.apple.quarantine /Applications/...`。
+发布包为自包含版本，无需额外安装 .NET 运行时。安装包未签名，首次运行 SmartScreen 可能提示"未知发布者"，选择「更多信息 → 仍要运行」即可。
 
 ## 从源码构建
 
@@ -121,13 +126,14 @@ dotnet publish MicaAgenda.Desktop -r win-x64 --self-contained true -c Release -o
 
 ## MCP 集成
 
-`desktop_todo_Calendar` 内置 MCP Server，默认端点：
+`desktop_todo_Calendar` 内置 MCP Server，默认端口 `17804`，监听 `0.0.0.0`（基于 `TcpListener`，无需管理员 `netsh http add urlacl`）：
 
 ```text
-http://localhost:17802/mcp
+http://<本机/局域网/组网 IP>:17804/mcp
 ```
 
-传输方式：Streamable HTTP + JSON-RPC 2.0。
+设置面板按「组网 > 局域网 > 其他」自动推荐地址，可多选（EasyTier / Tailscale / ZeroTier / WireGuard / 蒲公英等组网网卡优先），「复制 MCP 配置 JSON」会为每个勾选地址生成一个条目。
+传输方式：Streamable HTTP + JSON-RPC 2.0。鉴权使用独立 MCP Token（留空时沿用 HTTP API Token）。
 
 ### 可用 MCP 工具
 
@@ -149,8 +155,8 @@ Claude Desktop / Cursor 可添加：
 {
   "mcpServers": {
     "desktop_todo_Calendar": {
-      "type": "streamable-http",
-      "url": "http://localhost:17802/mcp",
+      "type": "http",
+      "url": "http://<组网或局域网 IP>:17804/mcp",
       "headers": {
         "Authorization": "Bearer YOUR_TOKEN_HERE"
       }
@@ -159,7 +165,7 @@ Claude Desktop / Cursor 可添加：
 }
 ```
 
-应用内“复制 MCP 配置 JSON”会自动带上当前真实 Token。请勿将真实 Token 提交到仓库。
+应用内“复制 MCP 配置 JSON”会自动带上当前真实 Token，并按勾选地址生成多条目配置。请勿将真实 Token 提交到仓库。
 
 ### Skill 文档
 
@@ -176,10 +182,10 @@ Claude Desktop / Cursor 可添加：
 
 ## HTTP API
 
-内置 HTTP API，默认端口 `17801`，仅监听 localhost。
+内置 HTTP API，默认端口 `17803`，仅监听 localhost。
 
 ```text
-http://localhost:17801
+http://localhost:17803
 ```
 
 支持任务查询、新增、编辑、删除、完成/取消完成、批量操作。详见 [API.md](API.md)。
@@ -213,18 +219,17 @@ X-Auth-Token: <token>
 
 ```text
 .
-├── MicaAgenda.App/
-│   ├── Assets/
-│   ├── Converters/
-│   ├── Helpers/
-│   ├── Models/
-│   ├── Services/
-│   │   ├── McpServer.cs
-│   │   ├── TaskApiServer.cs
-│   │   ├── McpDocsProvider.cs
-│   │   ├── DesktopEmbedService.cs
-│   │   └── ...
+├── MicaAgenda.Core/                 # 共用数据层、主题目录、桌面层 MCP 服务
+│   ├── Models/                      # ThemeCatalog / CalendarSettings / WindowBounds / AppConfig
+│   ├── Services/                    # McpServer / McpHttpListener / LocalAddressCatalog / McpClientConfig
 │   └── ViewModels/
+├── MicaAgenda.Desktop/              # Avalonia 跨平台宿主（Windows 安装包打的就是它）
+│   ├── Services/DesktopLayer.cs     # 真正的桌面层（SetParent 到桌面宿主）
+│   ├── MainWindow.axaml(.cs)
+│   └── SettingsWindow.axaml(.cs)
+├── MicaAgenda.App/                  # WPF 遗留宿主（仅 Windows，共用 Core）
+│   ├── Services/DesktopLayer.cs
+│   └── ...
 ├── MicaAgenda.Tests/
 ├── docs/
 │   └── index.html

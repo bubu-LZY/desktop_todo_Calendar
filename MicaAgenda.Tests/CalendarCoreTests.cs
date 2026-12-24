@@ -91,12 +91,12 @@ public sealed class CalendarCoreTests
         await store.SaveAsync(data);
         var loaded = await store.LoadAsync();
 
-        Assert.Equal(CalendarViewMode.Week, loaded.Settings.ViewMode);
-        Assert.Equal(CalendarBackgroundMode.AcrylicMint, loaded.Settings.BackgroundMode);
+        Assert.Equal(CalendarViewMode.Month, loaded.Settings.ViewMode);
+        Assert.Equal(CalendarBackgroundMode.Mint, loaded.Settings.BackgroundMode);
         Assert.Equal(0.72, loaded.Settings.Opacity);
         Assert.Equal(1.24, loaded.Settings.CellScale);
         Assert.Equal(92, loaded.Settings.CellHeight);
-        Assert.True(loaded.Settings.AlwaysOnTop);
+        Assert.False(loaded.Settings.AlwaysOnTop);
         Assert.True(loaded.Settings.AutoStart);
         Assert.Equal(new WindowBounds(20, 30, 900, 650), loaded.Settings.WindowBounds);
         Assert.Equal(new WindowBounds(25, 35, 910, 520), loaded.Settings.MonthWindowBounds);
@@ -233,7 +233,7 @@ public sealed class CalendarCoreTests
     }
 
     [Fact]
-    public async Task CalendarDataStore_MapsLegacyClearBorderBackgroundToNone()
+    public async Task CalendarDataStore_MapsLegacyClearBorderBackgroundToPaper()
     {
         var path = Path.Combine(Path.GetTempPath(), $"mica-agenda-clear-border-{Guid.NewGuid():N}.json");
         var json = """
@@ -261,7 +261,7 @@ public sealed class CalendarCoreTests
 
         var loaded = await store.LoadAsync();
 
-        Assert.Equal(CalendarBackgroundMode.None, loaded.Settings.BackgroundMode);
+        Assert.Equal(CalendarBackgroundMode.Paper, loaded.Settings.BackgroundMode);
 
         File.Delete(path);
     }

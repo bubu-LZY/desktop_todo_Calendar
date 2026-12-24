@@ -20,14 +20,11 @@ public sealed class AppConfig
     /// <summary>MCP 监听端口。</summary>
     public int McpPort { get; set; } = 17804;
 
-    /// <summary>是否启用与 my-mindmap agent 的复习计划同步（勾选状态由 my-mindmap agent 通过 MCP 轮询回写）。</summary>
-    public bool SyncMyMindMapEnabled { get; set; } = false;
+    /// <summary>MCP 独立访问口令（留空时沿用 <see cref="ApiToken"/>）。可单独重新生成。</summary>
+    public string McpToken { get; set; } = string.Empty;
 
-    /// <summary>my-mindmap agent 本地 HTTP Token（用于桌面端主动推送复习状态）。</summary>
-    public string MyMindMapToken { get; set; } = string.Empty;
-
-    /// <summary>my-mindmap agent 本地 HTTP 服务地址（默认端口 17800，与程序内置 HTTP API 一致）。</summary>
-    public string MindMapBaseUrl { get; set; } = "http://127.0.0.1:17800";
+    /// <summary>设置面板中勾选的 MCP 连接地址（组网 / 局域网）；为空时按默认优先级自动选取。</summary>
+    public List<string> McpAddresses { get; set; } = [];
 
     /// <summary>是否启用定时提醒（默认关闭，需配置 webhook 后开启）。</summary>
     public bool ReminderEnabled { get; set; }
@@ -83,17 +80,23 @@ public sealed class AppConfig
     /// </summary>
     public string ReportCustomWebhook { get; set; } = string.Empty;
 
-    /// <summary>是否启用自动备份（定时导出全年任务 JSON 并推送）。</summary>
+    /// <summary>是否启用自动备份（每天到点导出 JSON 到本地；配置了 WebDAV 时同时上传远端）。</summary>
     public bool BackupEnabled { get; set; }
 
     /// <summary>自动备份时间，格式 HH:mm。</summary>
     public string BackupTime { get; set; } = "23:00";
 
-    /// <summary>是否启用备份后自动发送到飞书（需填写飞书 webhook 地址）。</summary>
-    public bool BackupSendToFeishu { get; set; }
+    /// <summary>WebDAV 服务根地址（如 https://dav.example.com/dav/ 或 http://127.0.0.1:5005）。</summary>
+    public string WebDavUrl { get; set; } = string.Empty;
 
-    /// <summary>是否启用备份后自动发送到企业微信（需填写企微 webhook 地址）。</summary>
-    public bool BackupSendToWeCom { get; set; }
+    /// <summary>WebDAV 用户名（留空表示匿名访问）。</summary>
+    public string WebDavUsername { get; set; } = string.Empty;
+
+    /// <summary>WebDAV 密码 / 应用专用密码。</summary>
+    public string WebDavPassword { get; set; } = string.Empty;
+
+    /// <summary>WebDAV 远端备份目录（相对根地址，留空 = 根目录；默认 MicaAgenda）。</summary>
+    public string WebDavDirectory { get; set; } = "MicaAgenda";
 
     /// <summary>是否锁定窗口位置（禁止拖动/缩放）。</summary>
     public bool LockWindow { get; set; } = false;
@@ -104,10 +107,9 @@ public sealed class AppConfig
     /// <summary>是否以高优先级开机启动。</summary>
     public bool HighPriorityStartup { get; set; }
 
-    /// <summary>是否嵌入桌面（置底模式：沉在其他窗口之下）。默认关闭：
-    /// 开启后窗口常驻 HWND_BOTTOM，鼠标 hover 不到就点不到，对新用户
-    // 极不友好（看着像"无响应"）；需要的人去设置里勾选即可。</summary>
-    public bool EmbedDesktop { get; set; } = false;
+    /// <summary>是否启用真正的桌面层（始终为桌面宿主的子窗口，贴在壁纸之上、普通窗口之下）。
+    /// 本程序只支持桌面层，不存在置顶或其他层级，保留该字段仅为兼容既有配置序列化。</summary>
+    public bool EmbedDesktop { get; set; } = true;
 
     /// <summary>启动时自动向 GitHub Releases 检查新版本（默认开启；关掉后只能手动点「检查更新」）。</summary>
     public bool AutoCheckUpdate { get; set; } = true;
@@ -148,6 +150,21 @@ public sealed class AppConfig
 
     /// <summary>是否自动补全链接：开启后若 URL 不完整，自动补全到 /v1/chat/completions。</summary>
     public bool AiAutoCompleteUrl { get; set; } = true;
+
+    /// <summary>
+    /// 是否启用深度思考模式（默认关闭）。关闭时不向模型发送任何思考参数；
+    /// 开启后向模型传递 reasoning_effort / enable_thinking / thinking 等思考参数（仅部分模型支持）。
+    /// </summary>
+    public bool AiThinkingEnabled { get; set; }
+
+    /// <summary>采样温度（0~2）：越低回答越稳定，越高越发散。默认 0.7。</summary>
+    public double AiTemperature { get; set; } = 0.7;
+
+    /// <summary>
+    /// 外部 MCP 服务列表：AI 可作为 MCP 客户端连接这些服务，自行决定调用哪个工具并填写参数，
+    /// 从外部系统获取数据（搜索、网页、文件、数据库等）。
+    /// </summary>
+    public List<ExternalMcpServerConfig> ExternalMcpServers { get; set; } = [];
 
     /// <summary>
     /// 复制一份配置快照。设置窗口与主窗体共用同一个 AppConfig 实例，保存时是「就地改写」，
