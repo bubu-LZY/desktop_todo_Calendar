@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using MicaAgenda.App.Helpers;
+using MicaAgenda.App.Models;
 
 namespace MicaAgenda.Desktop.Services;
 
@@ -259,6 +261,13 @@ internal static class DesktopLayer
         var width = Math.Max(60, rect.Right - rect.Left);
         var height = Math.Max(40, rect.Bottom - rect.Top);
 
+        // 摘离之前先让旧宿主把这块区域标记重绘：窗口从桌面层回到普通顶层之后，
+        // 原来被它盖住的图标层需要补画回来（宿主句柄在 SetParent 之后就拿不到了）。
+        if (IsDesktopHost(parent))
+        {
+            RepaintHostRegions(parent, new[] { new IntRect(rect.Left, rect.Top, rect.Right, rect.Bottom) });
+        }
+
         SetParent(hwnd, IntPtr.Zero);
 
         var style = GetWindowLongPtr(hwnd, GwlStyle).ToInt64();
@@ -276,6 +285,93 @@ internal static class DesktopLayer
         }
 
         window.InvalidateVisual();
+    }
+
+    /// <summary>
+    /// 桌面层加固：窗口移动 / 缩放之后，把「原来盖住、现在不再盖住」的区域通知桌面宿主重画。
+    ///
+    /// <para>为什么需要：日历是桌面宿主的 WS_CHILD 子窗口，和桌面图标层（SHELLDLL_DefView，
+    /// 以及酷呆桌面这类接管了图标层的第三方窗口）互为兄弟。Win32 的兄弟子窗口会互相裁剪 ——
+    /// 日历矩形覆盖到的地方下层不绘制。移走后那块区域必须由下层自己收到失效通知才会补画；
+    /// 顶层窗口有 DWM 兜底，跨进程 DirectComposition 子窗口没有。这里只失效暴露出来的细条，
+    /// 宿主连同下层兄弟窗口只重画那几条，既不整屏刷新，也不触碰自己的矩形。</para>
+    /// </summary>
+    /// <param name="oldScreenRect">移动 / 缩放前的窗口屏幕矩形（物理像素）。</param>
+    public static void RepaintExposedArea(IntPtr hwnd, IntRect oldScreenRect)
+    {
+        if (!OperatingSystem.IsWindows() || hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var host = GetParent(hwnd);
+        if (host == IntPtr.Zero || !IsDesktopHost(host) || !GetWindowRect(hwnd, out var current))
+        {
+            return;
+        }
+
+        var exposed = WindowExposureResolver.ExposedBy(
+            oldScreenRect,
+            new IntRect(current.Left, current.Top, current.Right, current.Bottom));
+        RepaintHostRegions(host, exposed);
+    }
+
+    /// <summary>
+    /// 桌面层加固：窗口隐藏（收进托盘）或即将销毁时，把当前覆盖的整块区域通知宿主重画，
+    /// 让下层图标层把被盖住的部分补回来。
+    /// </summary>
+    public static void RepaintAreaUnderWindow(IntPtr hwnd)
+    {
+        if (!OperatingSystem.IsWindows() || hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var host = GetParent(hwnd);
+        if (host == IntPtr.Zero || !IsDesktopHost(host) || !GetWindowRect(hwnd, out var rect))
+        {
+            return;
+        }
+
+        RepaintHostRegions(host, new[] { new IntRect(rect.Left, rect.Top, rect.Right, rect.Bottom) });
+    }
+
+    /// <summary>
+    /// 把屏幕坐标矩形换算成宿主客户区坐标、裁到客户区内，再让宿主连同下层兄弟窗口失效重画。
+    /// </summary>
+    private static void RepaintHostRegions(IntPtr host, IReadOnlyList<IntRect> screenRects)
+    {
+        if (screenRects.Count == 0 || !GetClientRect(host, out var client))
+        {
+            return;
+        }
+
+        foreach (var screen in screenRects)
+        {
+            var topLeft = new Point32 { X = screen.Left, Y = screen.Top };
+            var bottomRight = new Point32 { X = screen.Right, Y = screen.Bottom };
+            if (!ScreenToClient(host, ref topLeft) || !ScreenToClient(host, ref bottomRight))
+            {
+                continue;
+            }
+
+            var update = new Rect32
+            {
+                Left = Math.Max(topLeft.X, 0),
+                Top = Math.Max(topLeft.Y, 0),
+                Right = Math.Min(bottomRight.X, client.Right),
+                Bottom = Math.Min(bottomRight.Y, client.Bottom)
+            };
+            if (update.Right <= update.Left || update.Bottom <= update.Top)
+            {
+                continue;
+            }
+
+            // 只失效这一条区域：宿主 + 与它相交的子孙窗口（桌面图标层 / 桌面整理程序等）。
+            // 刻意不加 RDW_UPDATENOW：同步等别的进程（explorer / 桌面整理软件）重绘会把拖动拖卡，
+            // 交给它们自己的消息循环尽快处理即可。
+            RedrawWindow(host, ref update, IntPtr.Zero, RdwInvalidate | RdwAllChildren);
+        }
     }
 
     /// <summary>这个窗口现在是不是挂在桌面宿主下面。</summary>
@@ -423,6 +519,8 @@ internal static class DesktopLayer
     private const uint SwpNoActivate = 0x0010;
     private const uint SwpFrameChanged = 0x0020;
     private const uint SwpShowWindow = 0x0040;
+    private const uint RdwInvalidate = 0x0001;
+    private const uint RdwAllChildren = 0x0080;
     private const uint SmtoNormal = 0x0000;
     private const int ClassNameCapacity = 64;
 
@@ -483,6 +581,9 @@ internal static class DesktopLayer
 
     [DllImport("user32.dll")]
     private static extern bool ScreenToClient(IntPtr hWnd, ref Point32 point);
+
+    [DllImport("user32.dll")]
+    private static extern bool RedrawWindow(IntPtr hWnd, ref Rect32 lprcUpdate, IntPtr hrgnUpdate, uint flags);
 
     [DllImport("user32.dll")]
     private static extern bool IsWindow(IntPtr hWnd);

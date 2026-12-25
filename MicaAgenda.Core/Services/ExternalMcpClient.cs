@@ -320,7 +320,7 @@ internal sealed class HttpMcpConnection : IMcpConnection
         {
             protocolVersion = "2024-11-05",
             capabilities = new { },
-            clientInfo = new { name = "MicaAgenda", version = "6.0.0" }
+            clientInfo = new { name = "MicaAgenda", version = "6.0.1" }
         }, ct);
 
         await SendNotificationAsync("notifications/initialized", new { }, ct);
@@ -585,7 +585,7 @@ internal sealed class StdioMcpConnection : IMcpConnection
         {
             protocolVersion = "2024-11-05",
             capabilities = new { },
-            clientInfo = new { name = "MicaAgenda", version = "6.0.0" }
+            clientInfo = new { name = "MicaAgenda", version = "6.0.1" }
         }, ct);
 
         await WriteLineAsync(JsonSerializer.Serialize(new

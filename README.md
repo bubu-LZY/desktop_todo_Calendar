@@ -92,8 +92,8 @@ https://bubu-lzy.github.io/desktop_todo_Calendar/
 
 | 平台 | 文件 |
 |---|---|
-| Windows | `desktop_todo_Calendar-Setup-6.0.0.exe` |
-| 源码 | `desktop_todo_Calendar-Source-6.0.0.zip` |
+| Windows | `desktop_todo_Calendar-Setup-6.0.1.exe` |
+| 源码 | `desktop_todo_Calendar-Source-6.0.1.zip` |
 
 Windows 安装包打包的是跨平台宿主 `MicaAgenda.Desktop.exe`（Avalonia），不是仅 Windows 的 WPF 宿主。
 

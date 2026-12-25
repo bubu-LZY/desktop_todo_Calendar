@@ -883,6 +883,7 @@ public partial class MainWindow : Window
     private void HideToTray()
     {
         DesktopEmbedService.SuppressAutoRestore = true;
+        var hwnd = NativeHandle();
         try
         {
             Hide();
@@ -890,6 +891,12 @@ public partial class MainWindow : Window
         finally
         {
             DesktopEmbedService.SuppressAutoRestore = false;
+        }
+
+        // 藏起来之后让桌面宿主把原来盖住的区域重画一遍，图标层不会留下我们矩形的空洞。
+        if (hwnd != IntPtr.Zero)
+        {
+            DesktopLayer.RepaintAreaUnderWindow(hwnd);
         }
     }
 
@@ -3591,6 +3598,10 @@ public partial class MainWindow : Window
             y = origin.Bottom - h;
         }
 
+        // 记下移动前的屏幕矩形：移动 / 缩放后要让桌面宿主重画露出来的那条区域，
+        // 否则下层桌面图标层（含酷呆桌面这类接管图标层的软件）可能在边界留下没重绘的残片。
+        GetWindowRect(hwnd, out var beforeRect);
+
         // 子窗口的 SetWindowPos 坐标相对父窗口客户区：把屏幕坐标的左上角换算成父客户区坐标
         var topLeft = new NativePoint { X = x, Y = y };
         var parent = GetParent(hwnd);
@@ -3601,6 +3612,8 @@ public partial class MainWindow : Window
 
         SetWindowPos(hwnd, IntPtr.Zero, topLeft.X, topLeft.Y, w, h,
             SwpNoZOrder | SwpNoActivate | SwpNoOwnerZOrder);
+
+        DesktopLayer.RepaintExposedArea(hwnd, new IntRect(beforeRect.Left, beforeRect.Top, beforeRect.Right, beforeRect.Bottom));
 
         // 同步 Avalonia 的逻辑尺寸：否则布局仍按旧的 Width / Height 约束，内容不会跟着缩放
         var dipW = w / scale;
@@ -3631,6 +3644,10 @@ public partial class MainWindow : Window
 
         var x = _shellDragWindowOriginPx.Left + pointer.X - _shellDragPointerOrigin.X;
         var y = _shellDragWindowOriginPx.Top + pointer.Y - _shellDragPointerOrigin.Y;
+
+        // 同缩放：移动前记下屏幕矩形，移动后让桌面宿主重画旧位置露出来的区域。
+        GetWindowRect(hwnd, out var beforeRect);
+
         var topLeft = new NativePoint { X = x, Y = y };
         var parent = GetParent(hwnd);
         if (parent != IntPtr.Zero)
@@ -3638,8 +3655,14 @@ public partial class MainWindow : Window
             MapWindowPoints(IntPtr.Zero, parent, ref topLeft, 1);
         }
 
-        return SetWindowPos(hwnd, IntPtr.Zero, topLeft.X, topLeft.Y, 0, 0,
+        var moved = SetWindowPos(hwnd, IntPtr.Zero, topLeft.X, topLeft.Y, 0, 0,
             SwpNoSize | SwpNoZOrder | SwpNoActivate);
+        if (moved)
+        {
+            DesktopLayer.RepaintExposedArea(hwnd, new IntRect(beforeRect.Left, beforeRect.Top, beforeRect.Right, beforeRect.Bottom));
+        }
+
+        return moved;
     }
 
     private const uint SwpNoSize = 0x0001;
