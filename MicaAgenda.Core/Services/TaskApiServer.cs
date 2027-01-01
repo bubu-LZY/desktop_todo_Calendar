@@ -314,6 +314,39 @@ public sealed class TaskApiServer : IDisposable
         }
 
         var date = payload.Date ?? DateOnly.FromDateTime(DateTime.Now);
+
+        // review=true：间隔复习 —— 首学任务 + 自动排到 D+1/3/8/21 的四条复习任务。
+        if (payload.Review == true)
+        {
+            var trimmedTitle = payload.Title.Trim();
+            var reviewBase = new CalendarTask
+            {
+                Date = date,
+                Title = trimmedTitle,
+                IsImportant = payload.IsImportant ?? false,
+                CreatedAt = DateTimeOffset.Now
+            };
+            lock (_syncRoot)
+            {
+                _data.Tasks.Add(reviewBase);
+                foreach (var offset in CalendarTask.ReviewOffsets)
+                {
+                    _data.Tasks.Add(new CalendarTask
+                    {
+                        Date = date.AddDays(offset),
+                        Title = "复习·D+" + offset + "：" + trimmedTitle,
+                        CreatedAt = DateTimeOffset.Now,
+                        ReviewOfId = reviewBase.Id,
+                        ReviewOffsetDays = offset,
+                    });
+                }
+            }
+
+            _onDataChanged();
+            await WriteJsonAsync(response, 200, ToDto(reviewBase));
+            return;
+        }
+
         var task = new CalendarTask
         {
             Date = date,
@@ -816,6 +849,8 @@ public sealed class TaskApiServer : IDisposable
         public DateOnly? Date { get; set; }
         public string? Title { get; set; }
         public bool? IsImportant { get; set; }
+        /// <summary>true = 间隔复习：首学任务 + D+1/3/8/21 四条自动复习任务。</summary>
+        public bool? Review { get; set; }
     }
 
     private sealed class UpdateTaskRequest

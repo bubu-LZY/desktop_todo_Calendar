@@ -98,6 +98,18 @@ public sealed class DayCellViewModel : ViewModelBase
     /// <summary>草稿任务时刻对应的 <see cref="TimeOnly"/>（落盘时用它）。</summary>
     public TimeOnly DraftTimeOnly => TimeOnly.FromTimeSpan(_draftTime);
 
+    private bool _draftIsReview;
+
+    /// <summary>
+    /// 格子弹窗里的「复习」开关：勾上后提交的是首学任务 + 自动排到
+    /// D+1 / D+3 / D+8 / D+21 的四条复习任务，而不是一条普通任务。
+    /// </summary>
+    public bool DraftIsReview
+    {
+        get => _draftIsReview;
+        set => SetProperty(ref _draftIsReview, value);
+    }
+
     /// <summary>多选下拉里可勾选的提醒档位（不含「不提醒」；一个都不勾就是不提醒）。</summary>
     public IReadOnlyList<string> ReminderLeadOptions => Helpers.ReminderLeadCatalog.SelectableLabels;
 
@@ -128,6 +140,7 @@ public sealed class DayCellViewModel : ViewModelBase
     {
         DraftTitle = string.Empty;
         DraftTime = DefaultDraftTime;
+        DraftIsReview = false;
         ReminderLeadLabels.Clear();
     }
 

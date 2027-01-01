@@ -381,7 +381,6 @@ public partial class MainWindow : Window
         _viewModel.WeekScrollHeadPrepended += OnWeekScrollHeadPrepended;
 
         // 右上角迷你 AI 对话卡片：注入数据与配置，与 MCP 的 AI 工具共用同一套任务执行逻辑。
-        AiPanel.Initialize(_viewModel.Data, _syncRoot, () => _config, OnDataChangedFromApi, CreateHostActions());
 
         // 先把内容挂上并渲染出来，首屏优先；
         // 下面那些与首屏无关的工作统一推迟到 Background 优先级，避免"启动卡两秒才显示全"。
@@ -792,7 +791,6 @@ public partial class MainWindow : Window
         _config = config;
 
         RunGuarded(UpdateCloseButtonVisibility, "OnSettingsApplied.UpdateCloseButton");
-        UpdateAiButton();
 
         // 重启 API（端口/开关/Token 可能变化）
         RunGuarded(() =>
@@ -885,21 +883,6 @@ public partial class MainWindow : Window
     private void UpdateCloseButtonVisibility()
     {
         CloseButton.Visibility = Visibility.Collapsed;
-    }
-
-    /// <summary>AI 顶栏按钮只在「启用 AI 助手」时显示；关闭时同时收起可能还开着的悬浮层。</summary>
-    private void UpdateAiButton()
-    {
-        if (AiButton is null)
-        {
-            return;
-        }
-
-        AiButton.Visibility = _config.AiEnabled ? Visibility.Visible : Visibility.Collapsed;
-        if (!_config.AiEnabled)
-        {
-            AiButton.IsChecked = false;
-        }
     }
 
     private void Window_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -1929,7 +1912,6 @@ public partial class MainWindow : Window
         }
 
         UpdateCloseButtonVisibility();
-        UpdateAiButton();
     }
 
     private void Window_DpiChanged(object sender, DpiChangedEventArgs e)
@@ -2356,15 +2338,6 @@ public partial class MainWindow : Window
     private void Settings_Click(object sender, RoutedEventArgs e)
     {
         OpenSettings();
-    }
-
-    /// <summary>
-    /// AI 悬浮层打开后把键盘焦点落进输入框：Popup 是独立顶层窗口，不会自动承接焦点，
-    /// 不聚焦的话用户点开就能看到输入框、却怎么也打不进字。延后一帧确保 PopupRoot 已挂载。
-    /// </summary>
-    private void AiPopup_Opened(object sender, EventArgs e)
-    {
-        Dispatcher.BeginInvoke(new Action(() => AiPanel.FocusInput()), DispatcherPriority.Loaded);
     }
 
     /// <summary>打开数据统计小面板（本周 / 本月完成情况）。</summary>

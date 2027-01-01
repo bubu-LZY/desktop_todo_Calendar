@@ -125,11 +125,8 @@ public sealed class AiInsightsTests
         Assert.Contains("get_task_stats", names);
         Assert.Contains("daily_briefing", names);
         Assert.Contains("move_overdue_tasks", names);
-        Assert.Contains("ai_chat", names);
-        var aiChat = tools.Single(t => t.Name == "ai_chat");
-        var schema = JsonSerializer.Serialize(aiChat.InputSchema);
-        Assert.Contains("sessionId", schema);
-        Assert.Contains("resetSession", schema);
+        // 内置 AI 助手（ai_chat 等多轮对话工具）已移除，只保留普适的任务 / 洞察工具
+        Assert.DoesNotContain("ai_chat", names);
     }
 
     [Fact]

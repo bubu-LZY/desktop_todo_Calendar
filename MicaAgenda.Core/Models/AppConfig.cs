@@ -95,8 +95,11 @@ public sealed class AppConfig
     /// <summary>WebDAV 密码 / 应用专用密码。</summary>
     public string WebDavPassword { get; set; } = string.Empty;
 
-    /// <summary>WebDAV 远端备份目录（相对根地址，留空 = 根目录；默认 MicaAgenda）。</summary>
+    /// <summary>WebDAV 远端备份目录（上传自动备份用；相对根地址，留空 = 根目录；默认 MicaAgenda）。</summary>
     public string WebDavDirectory { get; set; } = "MicaAgenda";
+
+    /// <summary>WebDAV 拉取目录（列出 / 导入远端备份用；留空 = 与备份目录相同）。</summary>
+    public string WebDavPullDirectory { get; set; } = string.Empty;
 
     /// <summary>是否锁定窗口位置（禁止拖动/缩放）。</summary>
     public bool LockWindow { get; set; } = false;

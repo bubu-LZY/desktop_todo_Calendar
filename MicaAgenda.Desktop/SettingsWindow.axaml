@@ -156,7 +156,6 @@
               <Button Classes="navItem" Content="定时报告" Tag="report" Click="Nav_Click" />
               <Button Classes="navItem" Content="自动备份" Tag="backup" Click="Nav_Click" />
               <Button Classes="navItem" Content="MCP 接口" Tag="mcp" Click="Nav_Click" />
-              <Button Classes="navItem" Content="AI 助手" Tag="ai" Click="Nav_Click" />
               <Button Classes="navItem" Content="桌面行为" Tag="desktop" Click="Nav_Click" />
               <Button Classes="navItem" Content="版本更新" Tag="update" Click="Nav_Click" />
               <Button Classes="navItem" Content="节假日数据" Tag="holiday" Click="Nav_Click" />
@@ -259,8 +258,8 @@
               <ComboBox x:Name="ReportDayOfMonthBox" Width="76" Margin="0,0,6,0" VerticalAlignment="Center" />
               <TextBlock Text="号（超出当月天数自动取月末）" Foreground="#9CA3AF" VerticalAlignment="Center" />
             </StackPanel>
-            <TextBlock Text="报告内容：完成率、耗时最长 / 完成最快 / 超时完成 / 至今未完成 / 逾期未完成。"
-                       Classes="hint" Margin="0,0,0,10" />
+            <TextBlock Text="报告形式：详细文字版（总览、每日趋势、耗时最长 / 完成最快 / 超时完成 / 至今未完成 / 逾期未完成与口径说明）；超长自动分段推送，MCP 可用 get_task_report 获取文字或结构化数据。"
+                       Classes="hint" Margin="0,0,0,10" TextWrapping="Wrap" />
             <TextBlock Text="推送渠道（可多选，勾几个就各发一条）" Classes="fieldLabel" Margin="0,0,0,4" />
 
             <!-- 每个渠道独立成「勾选 + 输入框」一行：原来两个裸复选框 + 下面一个网址框，
@@ -281,7 +280,7 @@
                        Classes="fieldLabel" Margin="0,0,0,4" />
             <TextBox x:Name="ReportCustomWebhookBox" Classes="inputBox" Margin="0,0,0,6" />
             <TextBlock Classes="hint" Margin="0,0,0,10" TextWrapping="Wrap"
-                       Text="留空则不发。自动识别飞书地址并用卡片推送，其他地址按企微 text 格式推送。" />
+                       Text="留空则不发。自动识别飞书地址并用卡片分段推送，其他地址按企微 text 分段推送。" />
             <StackPanel Orientation="Horizontal">
               <Button x:Name="ReportPreviewButton" Content="预览报告" Classes="actionButton" Click="ReportPreview_Click" />
               <Button x:Name="ReportSendNowButton" Content="立即发送" Classes="actionButton" Margin="8,0,0,0" Click="ReportSendNow_Click" />
@@ -320,13 +319,17 @@
                 <TextBox x:Name="WebDavPasswordBox" Classes="inputBox" PasswordChar="●" />
               </StackPanel>
             </Grid>
-            <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,8">
+            <Grid ColumnDefinitions="*,12,*" Margin="0,0,0,4">
               <StackPanel Grid.Column="0">
-                <TextBlock Text="远端备份目录（留空 = 根目录）" Classes="fieldLabel" Margin="0,0,0,4" />
+                <TextBlock Text="备份目录（上传，留空 = 根目录）" Classes="fieldLabel" Margin="0,0,0,4" />
                 <TextBox x:Name="WebDavDirBox" Classes="inputBox" />
               </StackPanel>
-              <Button x:Name="TestWebDavButton" Grid.Column="1" Content="测试连接" Classes="actionButton" Margin="8,0,0,0" VerticalAlignment="Bottom" Click="TestWebDav_Click" />
+              <StackPanel Grid.Column="2">
+                <TextBlock Text="拉取目录（列出 / 导入备份，留空 = 同备份目录）" Classes="fieldLabel" Margin="0,0,0,4" />
+                <TextBox x:Name="WebDavPullDirBox" Classes="inputBox" />
+              </StackPanel>
             </Grid>
+            <Button x:Name="TestWebDavButton" Content="测试连接" Classes="actionButton" Margin="0,0,0,8" HorizontalAlignment="Left" Click="TestWebDav_Click" />
             <TextBlock x:Name="WebDavTestStatus" Foreground="#157347" FontSize="11" Margin="0,0,0,10" TextWrapping="Wrap" />
 
             <TextBlock Text="从 WebDAV 拉取备份并导入" Classes="fieldLabel" Margin="0,0,0,4" />
@@ -338,7 +341,8 @@
               <Button x:Name="ImportWebDavMergeButton" Content="导入所选（合并）" Classes="actionButton" Click="ImportWebDavMerge_Click" />
               <Button x:Name="ImportWebDavRestoreButton" Content="覆盖导入（清空后恢复）" Classes="actionButton" Margin="8,0,0,0" Click="ImportWebDavRestore_Click" />
             </WrapPanel>
-            <TextBlock x:Name="WebDavImportStatus" Foreground="#157347" FontSize="11" Margin="0,0,0,10" TextWrapping="Wrap" />
+            <TextBlock x:Name="WebDavImportStatus" Foreground="#157347" FontSize="11" Margin="0,0,0,10" TextWrapping="Wrap"
+                       IsVisible="{Binding Text, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
 
             <WrapPanel Orientation="Horizontal">
               <Button x:Name="BackupNowButton" Content="立即备份" Classes="actionButton" Click="BackupNow_Click" />
@@ -366,14 +370,17 @@
               <TextBox x:Name="McpTokenBox" Grid.Column="0" Classes="inputBox" />
               <Button Grid.Column="1" Content="重新生成" Classes="actionButton" Margin="8,0,0,0" Click="RegenerateMcpToken_Click" />
             </Grid>
-            <TextBlock Text="可连接地址（组网优先，可多选；勾选的地址会一并写入 MCP 配置 JSON）"
+            <TextBlock Text="可连接地址（组网优先，可多选；每个勾选的地址各生成独立的 MCP JSON，单独复制，不会合并）"
                        Classes="fieldLabel" Margin="0,0,0,4" />
             <WrapPanel x:Name="McpAddressPanel" Margin="0,0,0,10" />
             <TextBlock Text="MCP 端点地址" Classes="fieldLabel" Margin="0,0,0,4" />
             <TextBox x:Name="McpEndpointBox" Classes="inputBox" IsReadOnly="True" AcceptsReturn="True" Height="56" Margin="0,0,0,10" />
-            <StackPanel Orientation="Horizontal">
+            <!-- 每个「启用」的网卡地址一个按钮：复制的就是这个地址的独立 MCP JSON，
+                 一键写进剪贴板（没有检测到 / 没勾选的网络不显示对应按钮） -->
+            <WrapPanel x:Name="McpCopyPanel" Margin="0,0,0,4" />
+            <TextBlock x:Name="McpCopyStatus" Classes="hint" Margin="0,2,0,0" />
+            <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
               <Button x:Name="CopySkillDocButton" Content="复制 Skill 文档" Classes="actionButton" Click="CopySkillDoc_Click" />
-              <Button x:Name="CopyMcpConfigButton" Content="复制 MCP 配置 JSON" Classes="actionButton" Margin="8,0,0,0" Click="CopyMcpConfig_Click" />
             </StackPanel>
             <TextBlock Text="Claude Desktop / Cursor 等客户端添加 MCP Server 后，即可直接调用本程序的查询/增删改查任务等工具。"
                        Classes="hint" Margin="0,8,0,0" />

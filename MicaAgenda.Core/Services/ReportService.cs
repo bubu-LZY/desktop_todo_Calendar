@@ -108,9 +108,7 @@ public sealed class ReportService : IDisposable
             }
 
             var report = TaskReportBuilder.Build(_data, _syncRoot, periodStart, today, isMonthly);
-            var text = TaskReportBuilder.RenderText(report);
-            var wecomMarkdown = TaskReportBuilder.RenderMarkdown(report);
-            var larkMarkdown = TaskReportBuilder.RenderFeishuMarkdown(report);
+            var payload = BuildPayload(report);
 
             var channels = BuildChannels(config);
             if (channels.Count == 0)
@@ -126,7 +124,7 @@ public sealed class ReportService : IDisposable
             {
                 try
                 {
-                    await channel.SendAsync(text, wecomMarkdown, larkMarkdown);
+                    await channel.SendAsync(payload);
                     anySent = true;
                 }
                 catch (Exception ex)
@@ -138,7 +136,7 @@ public sealed class ReportService : IDisposable
             if (anySent)
             {
                 MarkSent(periodKey);
-                ReportSent?.Invoke(text);
+                ReportSent?.Invoke(payload.Text);
                 if (errors.Count > 0)
                 {
                     AppLog.Error(new InvalidOperationException(string.Join(" | ", errors)), "ReportService(部分渠道失败)");
@@ -178,9 +176,7 @@ public sealed class ReportService : IDisposable
             : StartOfWeek(today);
 
         var report = TaskReportBuilder.Build(_data, _syncRoot, periodStart, today, isMonthly);
-        var text = TaskReportBuilder.RenderText(report);
-        var wecomMarkdown = TaskReportBuilder.RenderMarkdown(report);
-        var larkMarkdown = TaskReportBuilder.RenderFeishuMarkdown(report);
+        var payload = BuildPayload(report);
 
         var channels = BuildChannels(config);
         if (channels.Count == 0)
@@ -194,7 +190,7 @@ public sealed class ReportService : IDisposable
         {
             try
             {
-                await channel.SendAsync(text, wecomMarkdown, larkMarkdown);
+                await channel.SendAsync(payload);
                 sent.Add(channel.Name);
             }
             catch (Exception ex)
@@ -213,7 +209,7 @@ public sealed class ReportService : IDisposable
             : $"已推送到：{string.Join("、", sent)}\n以下渠道失败：\n{string.Join("\n", errors)}");
     }
 
-    /// <summary>预览当前周期的报告文本（不推送）。</summary>
+    /// <summary>预览当前周期的详细文字报告（不推送）。</summary>
     public string Preview()
     {
         var config = _configProvider();
@@ -226,6 +222,11 @@ public sealed class ReportService : IDisposable
         return TaskReportBuilder.RenderText(report);
     }
 
+    private static ReportPayload BuildPayload(TaskReport report) => new(
+        TaskReportBuilder.RenderText(report),
+        TaskReportBuilder.RenderMarkdown(report),
+        TaskReportBuilder.RenderFeishuMarkdown(report));
+
     private List<Channel> BuildChannels(AppConfig config)
     {
         var channels = new List<Channel>();
@@ -233,25 +234,22 @@ public sealed class ReportService : IDisposable
         if (config.ReportSendToFeishu && !string.IsNullOrWhiteSpace(config.FeishuWebhook))
         {
             var hook = config.FeishuWebhook.Trim();
-            // 飞书卡片走 lark_md：只喂它认的那份方言，否则 # / > / - 会原样显示（用户已截图反馈）。
-            channels.Add(new Channel("飞书", (_, _, larkMd) =>
-                _sender.SendFeishuCardAsync(hook, "任务完成情况", larkMd)));
+            channels.Add(new Channel("飞书", payload =>
+                _sender.SendFeishuCardChunksAsync(hook, "任务完成情况", payload.LarkMd)));
         }
 
         if (config.ReportSendToWeCom && !string.IsNullOrWhiteSpace(config.WeComWebhook))
         {
             var hook = config.WeComWebhook.Trim();
-            // 企微 markdown 支持块级语法，用排版更好的那份。
-            channels.Add(new Channel("企业微信", (_, wecomMarkdown, _) =>
-                _sender.SendWeComMarkdownAsync(hook, wecomMarkdown)));
+            channels.Add(new Channel("企业微信", payload =>
+                _sender.SendWeComMarkdownChunksAsync(hook, payload.WeComMarkdown)));
         }
 
         if (!string.IsNullOrWhiteSpace(config.ReportCustomWebhook))
         {
             var hook = config.ReportCustomWebhook.Trim();
-            // 自定义地址可能是飞书（会被自动识别成卡片）也可能是别的中转服务：两边都给。
-            channels.Add(new Channel("自定义 webhook", (text, _, larkMd) =>
-                _sender.SendCustomTextAsync(hook, text, larkMd)));
+            channels.Add(new Channel("自定义 webhook", payload =>
+                _sender.SendCustomTextAsync(hook, payload.Text, payload.LarkMd)));
         }
 
         return channels;
@@ -368,11 +366,9 @@ public sealed class ReportService : IDisposable
         _sender.Dispose();
     }
 
-    /// <summary>
-    /// 一个推送渠道。参数依次为：纯文本正文、企微 markdown 正文、飞书 lark_md 正文。
-    ///
-    /// <para>两种 markdown 之所以要分开传，是因为它们**语法不同**（飞书 lark_md 不认 # / &gt; / -），
-    /// 详见 <see cref="ReportDialect"/>。渠道实现只挑自己那份，不要"顺手"用另一份。</para>
-    /// </summary>
-    private sealed record Channel(string Name, Func<string, string, string, Task> SendAsync);
+    /// <summary>一份渲染好的文字版报告（纯文本 / 企微 markdown / 飞书 lark_md）。</summary>
+    private sealed record ReportPayload(string Text, string WeComMarkdown, string LarkMd);
+
+    /// <summary>一个推送渠道，接收同一份详细文字报告并按渠道支持的方言发送。</summary>
+    private sealed record Channel(string Name, Func<ReportPayload, Task> SendAsync);
 }

@@ -30,6 +30,39 @@ public sealed class MainViewModelTests
     }
 
     [Fact]
+    public void AddReviewTask_CreatesBaseTaskAndFourReviewFollowUps()
+    {
+        var data = new CalendarData();
+        var viewModel = new MainViewModel(data, () => new DateTimeOffset(2026, 5, 10, 9, 0, 0, TimeSpan.Zero));
+
+        var created = viewModel.AddReviewTask(new DateOnly(2026, 5, 12), "背单词", null, null);
+
+        // 返回 5 条：首学 + D+1/3/8/21
+        Assert.Equal(CalendarTask.ReviewOffsets.Count + 1, created.Count);
+        Assert.Equal(5, data.Tasks.Count);
+
+        var baseTask = created[0];
+        Assert.Equal(new DateOnly(2026, 5, 12), baseTask.Date);
+        Assert.Equal("背单词", baseTask.Title);
+        Assert.False(baseTask.IsReviewTask);
+
+        var offsets = data.Tasks
+            .Where(t => t.IsReviewTask)
+            .Select(t => (t.ReviewOffsetDays, t.Date, t.ReviewOfId, t.Title))
+            .ToList();
+        Assert.Equal(CalendarTask.ReviewOffsets, offsets.Select(o => o.Item1!.Value).ToList());
+        // 日期 = 首学日 + 偏移
+        Assert.All(offsets, o => Assert.Equal(baseTask.Date.AddDays(o.Item1!.Value), o.Date));
+        // 全部指向首学任务
+        Assert.All(offsets, o => Assert.Equal(baseTask.Id, o.ReviewOfId));
+        // 标题带 D+n 前缀，能一眼看出是哪一轮复习
+        Assert.Contains(offsets, o => o.Title == "复习·D+1：背单词");
+        Assert.Contains(offsets, o => o.Title == "复习·D+21：背单词");
+        // 日历格子能刷出这些复习任务
+        Assert.Contains(MonthDays(viewModel), day => day.Date == baseTask.Date.AddDays(8) && day.Tasks.Any(t => t.Title == "复习·D+8：背单词"));
+    }
+
+    [Fact]
     public void ToggleTaskCompletion_UpdatesTaskAndDisplayState()
     {
         var task = new CalendarTask

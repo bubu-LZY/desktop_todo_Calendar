@@ -1425,6 +1425,13 @@
                              Background="{DynamicResource InlineInputBackgroundBrush}"
                              KeyDown="TodayTaskTextBox_KeyDown"
                              LostFocus="TodayTaskTextBox_LostFocus" />
+                    <!-- 「复习」开关：勾上后提交的是首学任务 + 自动排到 D+1/3/8/21 的四条复习任务 -->
+                    <CheckBox Content="复习任务（自动在 D+1 / D+3 / D+8 / D+21 生成复习）"
+                              IsChecked="{Binding TodayTaskIsReview, Mode=TwoWay}"
+                              Visibility="{Binding IsAddingTodayTask, Converter={StaticResource BoolVisibility}}"
+                              FontSize="10.5"
+                              Foreground="{DynamicResource MutedTextBrush}"
+                              Margin="0,0,0,4" />
 
                     <!-- ===== 底部：本周任务完成情况（始终基于今天所在的那一周） + 上面日期任务分组列表 ===== -->
                     <ScrollViewer Grid.Row="2"
@@ -1645,15 +1652,6 @@
                     <!-- 数据统计 -->
                     <Button Style="{StaticResource SegmentButton}" Click="Statistics_Click" Margin="0,0,2,0" Padding="7,3"
                             Content="统计" ToolTip="查看本周 / 本月的任务完成情况统计" />
-                    <!-- AI 对话：ToggleButton 弹出迷你悬浮层，点其他位置自动收起（StaysOpen=False） -->
-                    <ToggleButton x:Name="AiButton" Style="{StaticResource AiToggleButton}" Content="AI"
-                                  Margin="0,0,2,0" ToolTip="AI 对话（自然语言增删改查任务）" />
-                    <Popup IsOpen="{Binding IsChecked, ElementName=AiButton, Mode=TwoWay}"
-                           PlacementTarget="{Binding ElementName=AiButton}"
-                           Placement="Bottom" StaysOpen="False" AllowsTransparency="True"
-                           Opened="AiPopup_Opened">
-                        <local:AiChatPanel x:Name="AiPanel" />
-                    </Popup>
                     <!-- 设置按钮：矢量齿轮图标（不用 ⚙ 字符，该字符在部分字体下会退化成彩色 emoji） -->
                     <Button Style="{StaticResource SegmentButton}" Click="Settings_Click" Margin="0,0,2,0" Padding="7,3">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">

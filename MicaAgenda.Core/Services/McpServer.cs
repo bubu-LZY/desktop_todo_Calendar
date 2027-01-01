@@ -430,7 +430,8 @@ public sealed partial class McpServer : IDisposable
                 GetArgString(args, "title"),
                 GetArgBool(args, "isImportant"),
                 GetArgTime(args, "time"),
-                GetArgReminderLeads(args, "reminders")),
+                GetArgReminderLeads(args, "reminders"),
+                GetArgBool(args, "review")),
             "update_task" => UpdateTask(GetArgGuid(args, "id"), args),
             "delete_task" => DeleteTask(GetArgGuid(args, "id")),
             "add_recurring_task" => AddRecurringTask(
@@ -447,14 +448,9 @@ public sealed partial class McpServer : IDisposable
             "delete_all_recurring_series" => DeleteAllRecurringSeries(),
             "send_report" => SendReport(),
             "preview_report" => PreviewReport(),
+            "get_task_report" => GetTaskReport(args),
             "run_backup" => RunBackup(),
             "clear_completed_tasks" => ClearCompletedTasks(),
-            "list_ai_models" => ListAiModelsAsync().GetAwaiter().GetResult(),
-            "test_ai_connection" => TestAiConnectionAsync().GetAwaiter().GetResult(),
-            "ai_chat" => ChatWithAiAsync(
-                GetArgString(args, "message"),
-                GetArgString(args, "sessionId"),
-                GetArgBool(args, "resetSession") ?? false).GetAwaiter().GetResult(),
             "complete_task" => SetCompletion(GetArgGuid(args, "id"), true),
             "uncomplete_task" => SetCompletion(GetArgGuid(args, "id"), false),
             "batch_tasks" => BatchTasks(args),
@@ -469,8 +465,6 @@ public sealed partial class McpServer : IDisposable
             "update_backup_settings" => UpdateBackupSettings(args),
             "list_webdav_backups" => ListWebDavBackups(),
             "import_webdav_backup" => ImportWebDavBackup(args),
-            "get_ai_settings" => GetAiSettings(),
-            "update_ai_settings" => UpdateAiSettings(args),
             "update_desktop_settings" => UpdateDesktopSettings(args),
             "refresh_holidays" => RefreshHolidays(),
             "delete_all_tasks" => DeleteAllTasks(args),
@@ -714,11 +708,50 @@ public sealed partial class McpServer : IDisposable
         };
     }
 
-    private object AddTask(DateOnly? date, string? title, bool? isImportant, TimeOnly? time, IReadOnlyList<int>? reminderLeads)
+    private object AddTask(DateOnly? date, string? title, bool? isImportant, TimeOnly? time, IReadOnlyList<int>? reminderLeads, bool? review = null)
     {
         if (string.IsNullOrWhiteSpace(title))
         {
             throw new ArgumentException("title is required");
+        }
+
+        var taskDate = date ?? DateOnly.FromDateTime(DateTime.Now);
+
+        // review=true：间隔复习模式 —— 首学任务 + 自动排到 D+1/3/8/21 的四条复习任务。
+        if (review == true)
+        {
+            var trimmedTitle = title.Trim();
+            var baseTask = new CalendarTask
+            {
+                Date = taskDate,
+                Title = trimmedTitle,
+                IsImportant = isImportant ?? false,
+                Time = NormalizeTaskTime(time),
+                CreatedAt = DateTimeOffset.Now
+            };
+            baseTask.SetReminderLeads(reminderLeads ?? [ReminderLeadCatalog.DefaultLeadMinutes]);
+            baseTask.SuppressMissedLeadReminders(DateTimeOffset.Now);
+
+            lock (_syncRoot)
+            {
+                _data.Tasks.Add(baseTask);
+                foreach (var offset in CalendarTask.ReviewOffsets)
+                {
+                    _data.Tasks.Add(new CalendarTask
+                    {
+                        Date = taskDate.AddDays(offset),
+                        Title = "复习·D+" + offset + "：" + trimmedTitle,
+                        Time = NormalizeTaskTime(time),
+                        CreatedAt = DateTimeOffset.Now,
+                        ReviewOfId = baseTask.Id,
+                        ReviewOffsetDays = offset,
+                    });
+                }
+            }
+
+            _onDataChanged();
+            return WithWriteVerification(ToDto(baseTask), baseTask.Id,
+                reminderLeads is not null ? "explicit" : "default");
         }
 
         var task = new CalendarTask
@@ -1333,10 +1366,11 @@ public sealed partial class McpServer : IDisposable
                     date = new { type = "string", description = "绝对日期 YYYY-MM-DD(如 2026-09-22)。相对时间请先用 compute_date 换算" },
                     time = new { type = "string", description = "任务时刻 HH:mm,如 14:30；null 表示不设具体时间" },
                     isImportant = new { type = "boolean", description = "是否重要" },
+                    review = new { type = "boolean", description = "true = 间隔复习模式：创建首学任务并自动在 D+1/D+3/D+8/D+21 各生成一条复习任务(标题为「复习·D+n：原标题」)，共 5 条。返回体 id 为首学任务 id" },
                     reminders = new
                     {
                         type = "array",
-                        description = "提醒档位标签,可多选;每个档位各提醒一次,如 [\"提前一天\",\"提前30分钟\"]。省略 = 默认「提前15分钟」；[] = 明确不提醒",
+                        description = "提醒档位标签,可多选;每个档位各提醒一次,如 [\"提前一天\",\"提前30分钟\"]。省略 = 默认「提前15分钟」；[] = 明确不提醒。review=true 时复习任务沿用同一组档位",
                         items = new { type = "string", @enum = ReminderEnum }
                     }
                 }, required = new[] { "title" } }),
@@ -1401,10 +1435,19 @@ public sealed partial class McpServer : IDisposable
                 }, required = new[] { "id" } }),
             Tool("delete_all_recurring_series", "删除所有周期任务系列(各自的源任务 + 全部实例)。不可撤销。",
                 new { type = "object", properties = new { } }),
-            Tool("send_report", "立即把「任务完成情况」报告推送到已配置的渠道(飞书卡片 / 企业微信 markdown / 自定义 webhook)。发送周期(周报 / 月报)与推送渠道由设置决定。",
+            Tool("send_report", "立即把「任务完成情况」详细文字报告推送到已配置的渠道(飞书卡片 / 企业微信 markdown / 自定义 webhook，超长自动分段发送)。发送周期(周报 / 月报)与推送渠道由设置决定。",
                 new { type = "object", properties = new { } }),
-            Tool("preview_report", "预览当前周期的任务完成情况报告文本(不发送)。",
+            Tool("preview_report", "预览当前设置周期的详细文字报告(不发送)。如需自定义日期区间、Markdown 或结构化 JSON 数据，请用 get_task_report。",
                 new { type = "object", properties = new { } }),
+            Tool("get_task_report", "获取「任务完成情况」详细文字报告或结构化数据（只读、不发送）。供第三方 Agent 拿去生成图片 / 图表或其他产物：period 可选 week(本周,默认)/month(本月)/custom(自定义区间)；传 start/end 时自动进入 custom。format 可选 text(详细文字版,默认)/markdown(企微版)/feishu(飞书 lark_md)/json(结构化数据，含 summary/daily/各分组明细，便于直接画图)。无论哪种格式都额外返回 daily 按日趋势数组。limit 为各明细分组条数上限(默认 50，最大 200)。",
+                new { type = "object", properties = new
+                {
+                    period = new { type = "string", description = "统计周期：week / month / custom，默认 week", @enum = new[] { "week", "month", "custom" } },
+                    start = new { type = "string", description = "自定义区间起始日期 YYYY-MM-DD(含)，传了即进入 custom" },
+                    end = new { type = "string", description = "自定义区间结束日期 YYYY-MM-DD(含)，默认今天" },
+                    format = new { type = "string", description = "返回格式：text / markdown / feishu / json", @enum = new[] { "text", "markdown", "feishu", "json" } },
+                    limit = new { type = "integer", description = "各明细分组条数上限，默认 50，最大 200" }
+                } }),
             Tool("run_backup", "立即执行一次备份：导出今年任务为 JSON 保存到本地，并在已配置 WebDAV 时自动上传到远端备份目录。",
                 new { type = "object", properties = new { } }),
             Tool("get_notification_settings", "查看当前的提醒 / 推送 / 报告设置：每日汇总提醒（开关与时间）、逾期预警、飞书 / 企业微信 webhook 是否已配置（脱敏显示，不回显完整凭据）、定时报告（周报 / 月报、发送时间、渠道、自定义 webhook）等。修改前可先调用它确认现状。",
@@ -1524,19 +1567,6 @@ public sealed partial class McpServer : IDisposable
                     mode = new { type = "string", description = "导入方式：merge(默认，合并新增) / replace(覆盖恢复，需 confirm=true)", @enum = new[] { "merge", "replace" } },
                     confirm = new { type = "boolean", description = "mode=replace 时必传 true（表示已向用户确认覆盖）" }
                 }, required = new[] { "name" } }),
-            Tool("get_ai_settings", "查看 AI 助手自身设置：模型、API URL、API Key 是否已配置（脱敏）、思考模式、温度、自动补全链接、已配置的外部 MCP 服务。",
-                new { type = "object", properties = new { } }),
-            Tool("update_ai_settings", "修改 AI 助手自身设置（下一轮对话立即生效）：baseUrl、apiKey、model、temperature(0~2)、thinkingEnabled、autoCompleteUrl。只改传入字段；apiKey 不会回显。",
-                new { type = "object", properties = new
-                {
-                    baseUrl = new { type = "string", description = "OpenAI 兼容 API 地址（http/https）" },
-                    apiKey = new { type = "string", description = "API Key（非空）" },
-                    model = new { type = "string", description = "模型名（非空）" },
-                    temperature = new { type = "number", description = "采样温度 0~2" },
-                    thinkingEnabled = new { type = "boolean", description = "是否开启深度思考模式" },
-                    autoCompleteUrl = new { type = "boolean", description = "是否自动补全 /v1/chat/completions" },
-                    confirm = new { type = "boolean", description = "修改 baseUrl 或 apiKey 时必传 true（表示是用户本人明确要求并提供的）" }
-                } }),
             Tool("update_desktop_settings", "修改桌面行为设置：lockWindow（锁定 / 解锁窗口位置，禁止拖动缩放）、autoStart（开机自启动，仅 Windows）。只改传入字段。",
                 new { type = "object", properties = new
                 {
@@ -1550,17 +1580,6 @@ public sealed partial class McpServer : IDisposable
                 {
                     confirm = new { type = "boolean", description = "必须为 true（表示已向用户确认清空全部任务）" }
                 } }),
-            Tool("list_ai_models", "列出已配置的 OpenAI 兼容 API 上可用的模型（GET /models）。",
-                new { type = "object", properties = new { } }),
-            Tool("test_ai_connection", "测试已配置的 OpenAI 兼容 API 连接是否可用。",
-                new { type = "object", properties = new { } }),
-            Tool("ai_chat", "与 AI 对话并用自然语言增删改查任务。模型会通过 function calling 自动调用任务工具（query/add/update/delete/complete/周期任务/统计/简报/逾期迁移等），返回最终文本回复。可传 sessionId 保留多轮上下文（同一会话里继续追问「那把它改到明天」能接上上一轮），resetSession=true 可清空该会话历史。",
-                new { type = "object", properties = new
-                {
-                    message = new { type = "string", description = "要发给 AI 的消息（自然语言）" },
-                    sessionId = new { type = "string", description = "可选会话 id：相同 sessionId 共享多轮上下文；不传则用默认会话" },
-                    resetSession = new { type = "boolean", description = "可选：true 表示先清空该 sessionId 的对话历史" }
-                }, required = new[] { "message" } })
         };
     }
 

@@ -466,6 +466,18 @@ public sealed class MainViewModel : ViewModelBase
     public IReadOnlyList<int> TodayTaskReminderLeads
         => Helpers.ReminderLeadCatalog.ToMinutesList(TodayTaskLeadLabels);
 
+    private bool _todayTaskIsReview;
+
+    /// <summary>
+    /// 右侧快速添加表单的「复习」开关：勾上后提交的不是一条普通任务，
+    /// 而是一条首学任务 + 自动排到 D+1 / D+3 / D+8 / D+21 的四条复习任务。
+    /// </summary>
+    public bool TodayTaskIsReview
+    {
+        get => _todayTaskIsReview;
+        set => SetProperty(ref _todayTaskIsReview, value);
+    }
+
     /// <summary>
     /// 面板快速添加时选的任务时刻（默认当天 9:00）。
     /// 清空选择就回到 9:00 —— 「没选时间」和「就是 9 点」在这里是同一种含义。
@@ -541,13 +553,23 @@ public sealed class MainViewModel : ViewModelBase
         var time = TodayTaskTimeOnly;
         // 面板日期要在复位之前取：它是本条任务实际归属的日期。
         var date = _panelDate;
+        // 复习开关要在复位草稿前取值：复位会把开关拨回普通任务。
+        var isReview = TodayTaskIsReview;
 
         ResetQuickAddDraft();
         IsAddingTodayTask = false;
 
-        return string.IsNullOrWhiteSpace(title)
-            ? null
-            : AddTask(date, title, leads, time);
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return null;
+        }
+
+        // 「复习」开关勾上：一条首学任务 + 自动排到 D+1/3/8/21 的四条复习任务。
+        if (isReview)
+        {
+            return AddReviewTask(date, title, leads, time)[0];
+        }
+        return AddTask(date, title, leads, time);
     }
 
     /// <summary>
@@ -562,6 +584,7 @@ public sealed class MainViewModel : ViewModelBase
         TodayTaskDraft = string.Empty;
         ResetLeadLabel();
         TodayTaskTimePopupOpen = false;
+        TodayTaskIsReview = false;
 
         // 面板日期也要复位 —— 否则在某个日期格子里加完一条后，下一次快速添加会静默落到
         // 同一个旧日期，用户以为加到了今天。
@@ -1377,6 +1400,58 @@ public sealed class MainViewModel : ViewModelBase
 
         RebuildCalendar();
         return master;
+    }
+
+    /// <summary>
+    /// 添加一条「复习任务」：先建首学任务（普通任务，作为复习组的根），
+    /// 再自动在 <c>+1 / +3 / +8 / +21</c> 天各生成一条复习任务，
+    /// 标题为「复习·D+n：原标题」，<see cref="CalendarTask.ReviewOfId"/> 指向首学任务。
+    /// 返回值第 0 项是首学任务，其后按 D+1/3/8/21 顺序是四条复习任务。
+    /// </summary>
+    public IReadOnlyList<CalendarTask> AddReviewTask(
+        DateOnly date,
+        string title,
+        IReadOnlyList<int>? reminderLeads,
+        TimeOnly? time)
+    {
+        var created = new List<CalendarTask>();
+        lock (_syncRoot)
+        {
+            var baseTask = new CalendarTask
+            {
+                Date = date,
+                Title = title.Trim(),
+                CreatedAt = _nowProvider(),
+                Time = NormalizeTaskTime(time)
+            };
+            baseTask.SetReminderLeads(reminderLeads ?? [Helpers.ReminderLeadCatalog.DefaultLeadMinutes]);
+            baseTask.SuppressMissedLeadReminders(_nowProvider());
+            _data.Tasks.Add(baseTask);
+            created.Add(baseTask);
+
+            foreach (var offset in CalendarTask.ReviewOffsets)
+            {
+                var review = new CalendarTask
+                {
+                    Date = date.AddDays(offset),
+                    Title = "复习·D+" + offset + "：" + title.Trim(),
+                    CreatedAt = _nowProvider(),
+                    Time = NormalizeTaskTime(time),
+                    ReviewOfId = baseTask.Id,
+                    ReviewOffsetDays = offset,
+                };
+                // 复习节点默认用与首学相同的提醒档位；同样压掉已经错过的陈旧提醒。
+                review.SetReminderLeads(reminderLeads ?? [Helpers.ReminderLeadCatalog.DefaultLeadMinutes]);
+                review.SuppressMissedLeadReminders(_nowProvider());
+                _data.Tasks.Add(review);
+                created.Add(review);
+            }
+
+            IsDirty = true;
+        }
+
+        RebuildCalendar();
+        return created;
     }
 
     /// <summary>删除整个周期任务系列（源任务 + 全部物化实例）。返回删除条数（0 = 系列不存在）。</summary>

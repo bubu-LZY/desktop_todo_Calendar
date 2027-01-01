@@ -224,14 +224,18 @@
                          Padding="4,3" FontSize="11.5" MinHeight="22"
                          PlaceholderText="任务内容，回车添加"
                          KeyDown="InlineTaskTextBox_KeyDown" />
-                <Grid ColumnDefinitions="Auto,*">
-                  <TextBlock Grid.Column="0" Text="提醒时间" FontSize="10.5" Margin="0,0,5,0"
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <!-- 「复习」开关：勾上后提交的是首学任务 + D+1/3/8/21 四条自动复习 -->
+                  <ToggleButton Classes="chip" Content="复习" FontSize="10" Height="20" Padding="6,0"
+                                CornerRadius="6" IsChecked="{Binding DraftIsReview, Mode=TwoWay}"
+                                ToolTip.Tip="间隔复习：自动在 D+1 / D+3 / D+8 / D+21 各生成一条复习任务" VerticalAlignment="Center" />
+                  <TextBlock Text="提醒时间" FontSize="10.5" Margin="0,0,5,0"
                              Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
-                  <ctl:ReminderLeadPicker Grid.Column="1" Tag="CellLeadBox"
+                  <ctl:ReminderLeadPicker Tag="CellLeadBox"
                                           HorizontalAlignment="Left"
                                           SelectedLabels="{Binding ReminderLeadLabels}"
                                           FirstLeadSelected="CellLeadPicker_FirstSelected" />
-                </Grid>
+                </StackPanel>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="4">
                   <Button Content="取消" FontSize="10.5" Padding="8,2" MinHeight="0"
                           Click="CellCancelAdd_Click" />
@@ -412,7 +416,7 @@
                （模板有自己的命名空间），宿主里既有右侧面板又有窄窗视图两份实例。 -->
           <StackPanel Grid.Row="1" Tag="AddTaskForm" IsVisible="{Binding IsAddingTodayTask}"
                       Margin="0,0,0,5" Spacing="4">
-            <Grid ColumnDefinitions="*,Auto,Auto">
+            <Grid ColumnDefinitions="*,Auto,Auto,Auto">
               <TextBox Grid.Column="0" Tag="TodayTaskDraftBox" Text="{Binding TodayTaskDraft}"
                        Padding="4,3" FontSize="11.5" MinHeight="22"
                        PlaceholderText="输入任务，回车添加"
@@ -422,18 +426,23 @@
                    TodayTaskTimePopupOpen：之前 Popup 嵌在 ToggleButton 内部，
                    #TimeToggle 名字引用在 DataTemplate 的多实例下解析不到 → 弹层打不开，
                    点按钮只会变蓝。改成同级 + VM 属性后不再依赖任何元素名字。 -->
-              <ToggleButton x:Name="TimeToggle" Grid.Column="1" Classes="chip" Content="{Binding TodayTaskTimeText}"
+              <ToggleButton x:Name="TimeToggle" Grid.Column="2" Classes="chip" Content="{Binding TodayTaskTimeText}"
                             Height="22" Padding="6,0" FontSize="10" CornerRadius="6" Margin="3,0,0,0"
                             VerticalAlignment="Center"
                             IsChecked="{Binding TodayTaskTimePopupOpen, Mode=TwoWay}"
                             ToolTip.Tip="任务时刻，默认 09:00（点击修改）" />
-              <ctl:ReminderLeadPicker Grid.Column="2" Tag="TaskLeadBox" Compact="True"
+              <!-- 「复习」开关：勾上后提交的是首学任务 + 自动排到 D+1/3/8/21 的四条复习任务 -->
+              <ToggleButton Grid.Column="1" Classes="chip" Content="复习" FontSize="10" Height="22" Padding="6,0"
+                            CornerRadius="6" Margin="3,0,0,0" VerticalAlignment="Center"
+                            IsChecked="{Binding TodayTaskIsReview, Mode=TwoWay}"
+                            ToolTip.Tip="间隔复习：自动在 D+1 / D+3 / D+8 / D+21 各生成一条复习任务" />
+              <ctl:ReminderLeadPicker Grid.Column="3" Tag="TaskLeadBox" Compact="True"
                                       Margin="3,0,0,0"
                                       VerticalAlignment="Center"
                                       ToolTip.Tip="提醒按「任务时间」往前推，可多选；一个都不勾＝不提醒"
                                       SelectedLabels="{Binding TodayTaskLeadLabels}"
                                       FirstLeadSelected="TodayLeadPicker_FirstSelected" />
-              <Popup Grid.Column="1" IsOpen="{Binding TodayTaskTimePopupOpen, Mode=TwoWay}"
+              <Popup Grid.Column="2" IsOpen="{Binding TodayTaskTimePopupOpen, Mode=TwoWay}"
                      PlacementTarget="{Binding #TimeToggle}"
                      Placement="Bottom" VerticalOffset="3" IsLightDismissEnabled="True">
                 <!-- 弹层里也带 AddTaskForm 标记：焦点判定把弹层内当表单内，不会误提交 -->
@@ -778,8 +787,6 @@
                       ToolTip.Tip="查看本周 / 本月的任务完成情况统计" />
               <Button Classes="toolbar" Content="周期" VerticalAlignment="Center" Click="RecurringTask_Click"
                       ToolTip.Tip="管理周期任务（每天 / 每周 / 每月 / 每年自动重复）" />
-              <Button x:Name="AiButton" Classes="toolbar" Content="AI" VerticalAlignment="Center" Click="AiChat_Click"
-                      ToolTip.Tip="AI 对话（自然语言增删改查任务）" />
               <Button Classes="toolbar" Content="设置" VerticalAlignment="Center" Click="Settings_Click" />
               <Button x:Name="LockButton" Classes="toolbar" Width="26" Padding="0" VerticalAlignment="Center" Click="LockPosition_Click">
                 <Path x:Name="LockIcon" Width="12" Height="12" Stretch="Uniform"
@@ -810,13 +817,6 @@
                         Content="{Binding}"
                         ContentTemplate="{StaticResource RightPanelTemplate}" />
 
-        <!-- AI 迷你对话覆盖层 -->
-        <Border x:Name="AiBackdrop" Grid.RowSpan="2" Background="#01000000"
-                IsVisible="False" ZIndex="90"
-                PointerPressed="AiBackdrop_PointerPressed" />
-        <ctl:AiChatPanel x:Name="AiPanel" Grid.Row="1"
-                         HorizontalAlignment="Right" VerticalAlignment="Top"
-                         Margin="0,6,6,0" ZIndex="100" IsVisible="False" />
       </Grid>
     </Border>
 

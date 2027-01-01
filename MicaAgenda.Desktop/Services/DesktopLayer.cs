@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using Avalonia;
@@ -10,23 +9,27 @@ using MicaAgenda.App.Models;
 namespace MicaAgenda.Desktop.Services;
 
 /// <summary>
-/// 真正的桌面层：把日历挂件窗口 <c>SetParent</c> 到桌面宿主窗口上，让它成为桌面的一部分
-/// —— 贴在壁纸之上、任何普通窗口之下，按 Win+D /「显示桌面」时跟着桌面一起露出来。
+/// 桌面挂件的层级锚定：把日历窗口做成<b>顶层窗口</b>，再用 <c>SetWindowPos(hwnd, host, ...)</c>
+/// 精确插在桌面宿主（带 <c>SHELLDLL_DefView</c> 的 WorkerW / Progman）<b>正上方</b>。
+/// 贴在桌面图标之上、任何普通窗口与任务栏之下，按 Win+D /「显示桌面」时跟着桌面一起露出来。
 ///
-/// <para>严格参照捉羊便签 <c>MicaAgenda.Notes/DesktopLayer.cs</c> 的设计：
-/// 按「谁带着 <c>SHELLDLL_DefView</c> 就是桌面宿主」去找，Progman / WorkerW 都认；
-/// 不加 <c>WS_EX_LAYERED</c>；Explorer 重启时宿主句柄更换，靠 <see cref="Generation"/>
-/// 通知上层重建窗口。</para>
+/// <para><b>为什么不再 <c>SetParent</c> 成桌面宿主的子窗口（6.1.3 起）。</b>
+/// 旧实现把窗口 <c>SetParent</c> 到 Progman/WorkerW 并加 <c>WS_CHILD</c>，于是日历与
+/// <c>SHELLDLL_DefView</c>（以及酷呆桌面 <c>_cls_desk_</c>、捉羊便签等）互为兄弟子窗口。
+/// 日历本身是「无边框 + 逐像素透明」的 <c>WS_EX_LAYERED</c> 窗口：分层子窗口与跨进程兄弟窗口
+/// 混排时，Win32 不会用 DWM 正确合成透明度，透明边框会采到父窗口 DC 里残留的图标像素，
+/// 移动 / 缩放时还会出现「谁盖谁」的残片 —— 这正是用户反馈的「和图标打架、边框带一部分图标图」。
+/// 顶层窗口由 DWM 统一合成，既没有兄弟窗口互相裁剪，也不需要手工 <c>RedrawWindow</c> 补画暴露细条。</para>
 ///
-/// <para><b>日历挂件的适配（与便签刻意的差别）</b>：便签是"点一下抬起成普通窗口、编辑完沉回"，
-/// 日历挂件<b>永久留在桌面层，绝不抬起、绝不置顶</b>。为此：</para>
+/// <para><b>层级语义不变：</b></para>
 /// <list type="number">
-/// <item>平时给窗口加 <c>WS_EX_NOACTIVATE</c>，点击不抢前台；</item>
-/// <item>有输入框拿到焦点时临时摘掉该位，并用 <c>AttachThreadInput + SetFocus</c> 把键盘交给
-/// 本窗口（<b>不</b>调 <c>SetForegroundWindow</c>，顶层宿主 Progman 始终留在 Z 序底部，
-/// 所以绝不会"点一下就浮到最前面"）；</item>
-/// <item>拖动 / 缩放改 <c>Window.Position</c> / <c>Width/Height</c>，不走系统
-/// <c>BeginMoveDrag</c>（子窗口上那条路会请求激活与抬升）。</item>
+/// <item>桌面图标树（SHELLDLL_DefView / SysListView32 / 第三方桌面整理）→ 最底；</item>
+/// <item>日历挂件（顶层、无父窗口，紧挨宿主之上）→ 图标之上；</item>
+/// <item>任务栏与普通应用窗口 → 日历之上；</item>
+/// <item>平时加 <c>WS_EX_NOACTIVATE</c> 不抢前台；输入框拿焦点时临时摘掉该位，用
+/// <c>AttachThreadInput + SetFocus</c> 交出键盘（<b>不</b>调 <c>SetForegroundWindow</c>，
+/// 且不抬升 Z 序）；</item>
+/// <item>Explorer 重启时宿主句柄更换，靠 <see cref="Generation"/> 通知上层重新锚定。</item>
 /// </list>
 /// </summary>
 internal static class DesktopLayer
@@ -35,8 +38,7 @@ internal static class DesktopLayer
     private static ushort _taskbarCreatedMessage;
 
     /// <summary>
-    /// 桌面宿主换过几次。Explorer 重启会把 Progman 整个销毁 —— 挂在它下面的子窗口会
-    /// 跟着一起销毁（Win32 的父子窗口语义），所以调用方要靠这个计数判断"窗口可能已经没了"。
+    /// 桌面宿主换过几次。Explorer 重启会销毁旧的 Progman / WorkerW，必须重新锚定到新宿主。
     /// </summary>
     public static int Generation { get; private set; }
 
@@ -44,7 +46,7 @@ internal static class DesktopLayer
     public static IntPtr Host => FindHost();
 
     /// <summary>
-    /// 找一个能当宿主的桌面窗口：优先"带 SHELLDLL_DefView 的 WorkerW"（Win10 / 旧版 Win11），
+    /// 找一个能当锚点的桌面窗口：优先"带 SHELLDLL_DefView 的 WorkerW"（Win10 / 旧版 Win11），
     /// 其次"带 SHELLDLL_DefView 的 Progman"（Win11 24H2 之后的 raised desktop），
     /// 最后才走 0x052C 催生 WorkerW 的老路。
     /// </summary>
@@ -103,7 +105,6 @@ internal static class DesktopLayer
         _host = found;
         if (found != IntPtr.Zero && found != previous && previous != IntPtr.Zero)
         {
-            // 换了宿主 = Explorer 重启过。递增计数，让上层有机会重建窗口。
             Generation++;
             AppLog.Error(null, $"DesktopLayer: 桌面宿主已更换 0x{previous.ToInt64():X} → 0x{found.ToInt64():X}");
             _taskbarCreatedMessage = RegisterWindowMessage("TaskbarCreated");
@@ -113,9 +114,8 @@ internal static class DesktopLayer
     }
 
     /// <summary>
-    /// 把窗口挂到桌面宿主上。<paramref name="screenRect"/> 是挂之前的屏幕矩形（物理像素）。
-    /// 挂上之后窗口坐标变成宿主客户区坐标，所以要先换算；换算出界（多屏时宿主只盖住主屏）
-    /// 就放弃挂载，让调用方退回普通窗口路径。
+    /// 把窗口锚定在桌面宿主正上方（顶层窗口，不设父窗口）。
+    /// 从 6.1.2 及更早版本升级时，会把遗留的 <c>WS_CHILD</c> 子窗口挂载平滑迁回顶层。
     /// </summary>
     public static bool Attach(IntPtr hwnd, Window window, out string reason)
     {
@@ -139,72 +139,45 @@ internal static class DesktopLayer
             return false;
         }
 
-        if (GetParent(hwnd) == host)
-        {
-            reason = "已经在桌面层";
-            return true;
-        }
-
-        // 已经挂在另一个（旧的）宿主上，先摘下来再重新挂，避免残留 WS_CHILD。
+        // 遗留子窗口迁移：先摘回顶层，再按屏幕坐标锚定，位置不会跳。
         if (GetParent(hwnd) != IntPtr.Zero)
         {
             Detach(hwnd, window, CurrentScreenPosition(hwnd));
+        }
+
+        var style = GetWindowLongPtr(hwnd, GwlStyle).ToInt64();
+        if ((style & WsChild) != 0)
+        {
+            SetWindowLongPtr(hwnd, GwlStyle, new IntPtr(style & ~WsChild));
         }
 
         GetWindowRect(hwnd, out var rect);
         var width = Math.Max(60, rect.Right - rect.Left);
         var height = Math.Max(40, rect.Bottom - rect.Top);
 
-        // 屏幕坐标 → 宿主客户区坐标。多屏时宿主不一定盖住副屏，出界就别挂。
-        var origin = new Point32 { X = rect.Left, Y = rect.Top };
-        if (!ScreenToClient(host, ref origin))
-        {
-            reason = "坐标换算失败";
-            return false;
-        }
-
-        GetClientRect(host, out var client);
-        if (origin.X < -width + 20 || origin.Y < -height + 20
-            || origin.X > client.Right - 20 || origin.Y > client.Bottom - 20)
-        {
-            reason = $"挂件不在桌面宿主覆盖范围内（{origin.X},{origin.Y} 超出 {client.Right}x{client.Bottom}）";
-            return false;
-        }
-
-        var style = GetWindowLongPtr(hwnd, GwlStyle).ToInt64();
-        SetWindowLongPtr(hwnd, GwlStyle, new IntPtr(style | WsChild));
-
-        SetParent(hwnd, host);
-        if (GetParent(hwnd) != host)
-        {
-            SetWindowLongPtr(hwnd, GwlStyle, new IntPtr(style));
-            reason = "SetParent 失败";
-            return false;
-        }
-
-        // 排到宿主子窗口 z 序的最前面 = 在 SHELLDLL_DefView（桌面图标）之上。
-        // 不能带 SWP_NOZORDER：SetParent 会把子窗口塞在最底，结果就是"画得出来但点不进去"。
-        SetWindowPos(hwnd, IntPtr.Zero, origin.X, origin.Y, width, height,
+        // hWndInsertAfter = host：顶层 Z 序里紧贴桌面宿主之上。
+        // 注意不能传 HWND_TOP（那会盖住普通应用窗口），也不能传 SWP_NOZORDER（那会把挂件埋到桌面下）。
+        // 宿主的全部子孙（SHELLDLL_DefView / SysListView32 / 酷呆桌面 _cls_desk_）都在宿主之下，
+        // 因此日历稳稳在图标上一层，且不与它们互为兄弟，彻底消除透明边框采到图标像素的问题。
+        SetWindowPos(hwnd, host, rect.Left, rect.Top, width, height,
             SwpNoActivate | SwpShowWindow | SwpFrameChanged);
 
-        // 挂成别的进程的子窗口后，Avalonia 可能在 WM_SIZE 等时机重写扩展样式，补一次裁切。
         SetNoActivateStyle(hwnd, true);
         HideFromTaskbar(hwnd);
 
         if (!IsWindowVisible(hwnd))
         {
-            Detach(hwnd, window, new PixelPoint(rect.Left, rect.Top));
-            reason = "挂上之后窗口不可见";
+            reason = "锚定之后窗口不可见";
             return false;
         }
 
-        reason = $"已挂到 {ClassOf(host)}(0x{host.ToInt64():X})";
+        reason = $"已锚定在 {ClassOf(host)}(0x{host.ToInt64():X}) 之上";
         return true;
     }
 
     /// <summary>
-    /// 幂等地保证窗口挂在桌面层：宿主换了 / Avalonia 重建了原生窗口 / 挂载失败过，
-    /// 低频巡检时调一次就能自愈。绝不把窗口抬到普通顶层。
+    /// 幂等地保证窗口锚定在桌面宿主正上方：宿主换了 / 窗口被抬升 / 遗留子窗口挂载，
+    /// 低频巡检时调一次就能自愈。绝不把窗口抬到普通应用窗口之上。
     /// </summary>
     public static bool EnsureAttached(IntPtr hwnd, Window window, out string reason)
     {
@@ -227,22 +200,36 @@ internal static class DesktopLayer
             return false;
         }
 
-        var parent = GetParent(hwnd);
-        if (parent == host)
+        if (GetParent(hwnd) != IntPtr.Zero)
         {
-            // 稳态：确认自己仍在桌面图标之上即可，绝不碰普通窗口的 Z 序。
-            SetNoActivateStyle(hwnd, true);
-            HideFromTaskbar(hwnd);
-            reason = "已在桌面层";
-            return true;
+            return Attach(hwnd, window, out reason);
         }
 
-        return Attach(hwnd, window, out reason);
+        var style = GetWindowLongPtr(hwnd, GwlStyle).ToInt64();
+        if ((style & WsChild) != 0)
+        {
+            SetWindowLongPtr(hwnd, GwlStyle, new IntPtr(style & ~WsChild));
+        }
+
+        // GetWindow(GW_HWNDNEXT) = 顶层 Z 序中紧挨在本窗口下方的窗口。
+        // 稳态下它应当就是桌面宿主；若不是，说明本窗口被抬到了普通窗口之上，
+        // 或者宿主更换 / 有别的窗口插到了宿主与我们之间，重新插回宿主正上方即可。
+        // 只在漂移时调 SetWindowPos，稳态零开销。
+        if (GetWindow(hwnd, GwHwndNext) != host)
+        {
+            SetWindowPos(hwnd, host, 0, 0, 0, 0,
+                SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoOwnerZOrder);
+        }
+
+        SetNoActivateStyle(hwnd, true);
+        HideFromTaskbar(hwnd);
+        reason = "已在桌面层";
+        return true;
     }
 
     /// <summary>
-    /// 从桌面宿主摘回普通顶层窗口（只在窗口销毁 / 平台切换等必要时刻调用；
-    /// 日常运行绝不调用，避免"点一下就置顶"）。
+    /// 兼容旧调用：把遗留的子窗口挂载摘回顶层（正常运行时窗口本就没有父窗口，直接返回）。
+    /// 日常运行绝不调用，避免"点一下就置顶"。
     /// </summary>
     public static void Detach(IntPtr hwnd, Window window, PixelPoint screenPosition, bool activate = false)
     {
@@ -252,129 +239,40 @@ internal static class DesktopLayer
         }
 
         var parent = GetParent(hwnd);
-        if (parent == IntPtr.Zero)
+        if (parent != IntPtr.Zero)
         {
-            return;
+            GetWindowRect(hwnd, out var rect);
+            var width = Math.Max(60, rect.Right - rect.Left);
+            var height = Math.Max(40, rect.Bottom - rect.Top);
+
+            SetParent(hwnd, IntPtr.Zero);
+
+            var style = GetWindowLongPtr(hwnd, GwlStyle).ToInt64();
+            if ((style & WsChild) != 0)
+            {
+                SetWindowLongPtr(hwnd, GwlStyle, new IntPtr(style & ~WsChild));
+            }
+
+            SetWindowPos(hwnd, IntPtr.Zero, screenPosition.X, screenPosition.Y, width, height,
+                SwpNoZOrder | SwpNoActivate | SwpShowWindow | SwpFrameChanged);
+            window.InvalidateVisual();
         }
-
-        GetWindowRect(hwnd, out var rect);
-        var width = Math.Max(60, rect.Right - rect.Left);
-        var height = Math.Max(40, rect.Bottom - rect.Top);
-
-        // 摘离之前先让旧宿主把这块区域标记重绘：窗口从桌面层回到普通顶层之后，
-        // 原来被它盖住的图标层需要补画回来（宿主句柄在 SetParent 之后就拿不到了）。
-        if (IsDesktopHost(parent))
+        else
         {
-            RepaintHostRegions(parent, new[] { new IntRect(rect.Left, rect.Top, rect.Right, rect.Bottom) });
+            var style = GetWindowLongPtr(hwnd, GwlStyle).ToInt64();
+            if ((style & WsChild) != 0)
+            {
+                SetWindowLongPtr(hwnd, GwlStyle, new IntPtr(style & ~WsChild));
+            }
         }
-
-        SetParent(hwnd, IntPtr.Zero);
-
-        var style = GetWindowLongPtr(hwnd, GwlStyle).ToInt64();
-        if ((style & WsChild) != 0)
-        {
-            SetWindowLongPtr(hwnd, GwlStyle, new IntPtr(style & ~WsChild));
-        }
-
-        SetWindowPos(hwnd, IntPtr.Zero, screenPosition.X, screenPosition.Y, width, height,
-            SwpNoZOrder | SwpNoActivate | SwpShowWindow | SwpFrameChanged);
 
         if (activate)
         {
             SetForegroundWindow(hwnd);
         }
-
-        window.InvalidateVisual();
     }
 
-    /// <summary>
-    /// 桌面层加固：窗口移动 / 缩放之后，把「原来盖住、现在不再盖住」的区域通知桌面宿主重画。
-    ///
-    /// <para>为什么需要：日历是桌面宿主的 WS_CHILD 子窗口，和桌面图标层（SHELLDLL_DefView，
-    /// 以及酷呆桌面这类接管了图标层的第三方窗口）互为兄弟。Win32 的兄弟子窗口会互相裁剪 ——
-    /// 日历矩形覆盖到的地方下层不绘制。移走后那块区域必须由下层自己收到失效通知才会补画；
-    /// 顶层窗口有 DWM 兜底，跨进程 DirectComposition 子窗口没有。这里只失效暴露出来的细条，
-    /// 宿主连同下层兄弟窗口只重画那几条，既不整屏刷新，也不触碰自己的矩形。</para>
-    /// </summary>
-    /// <param name="oldScreenRect">移动 / 缩放前的窗口屏幕矩形（物理像素）。</param>
-    public static void RepaintExposedArea(IntPtr hwnd, IntRect oldScreenRect)
-    {
-        if (!OperatingSystem.IsWindows() || hwnd == IntPtr.Zero)
-        {
-            return;
-        }
-
-        var host = GetParent(hwnd);
-        if (host == IntPtr.Zero || !IsDesktopHost(host) || !GetWindowRect(hwnd, out var current))
-        {
-            return;
-        }
-
-        var exposed = WindowExposureResolver.ExposedBy(
-            oldScreenRect,
-            new IntRect(current.Left, current.Top, current.Right, current.Bottom));
-        RepaintHostRegions(host, exposed);
-    }
-
-    /// <summary>
-    /// 桌面层加固：窗口隐藏（收进托盘）或即将销毁时，把当前覆盖的整块区域通知宿主重画，
-    /// 让下层图标层把被盖住的部分补回来。
-    /// </summary>
-    public static void RepaintAreaUnderWindow(IntPtr hwnd)
-    {
-        if (!OperatingSystem.IsWindows() || hwnd == IntPtr.Zero)
-        {
-            return;
-        }
-
-        var host = GetParent(hwnd);
-        if (host == IntPtr.Zero || !IsDesktopHost(host) || !GetWindowRect(hwnd, out var rect))
-        {
-            return;
-        }
-
-        RepaintHostRegions(host, new[] { new IntRect(rect.Left, rect.Top, rect.Right, rect.Bottom) });
-    }
-
-    /// <summary>
-    /// 把屏幕坐标矩形换算成宿主客户区坐标、裁到客户区内，再让宿主连同下层兄弟窗口失效重画。
-    /// </summary>
-    private static void RepaintHostRegions(IntPtr host, IReadOnlyList<IntRect> screenRects)
-    {
-        if (screenRects.Count == 0 || !GetClientRect(host, out var client))
-        {
-            return;
-        }
-
-        foreach (var screen in screenRects)
-        {
-            var topLeft = new Point32 { X = screen.Left, Y = screen.Top };
-            var bottomRight = new Point32 { X = screen.Right, Y = screen.Bottom };
-            if (!ScreenToClient(host, ref topLeft) || !ScreenToClient(host, ref bottomRight))
-            {
-                continue;
-            }
-
-            var update = new Rect32
-            {
-                Left = Math.Max(topLeft.X, 0),
-                Top = Math.Max(topLeft.Y, 0),
-                Right = Math.Min(bottomRight.X, client.Right),
-                Bottom = Math.Min(bottomRight.Y, client.Bottom)
-            };
-            if (update.Right <= update.Left || update.Bottom <= update.Top)
-            {
-                continue;
-            }
-
-            // 只失效这一条区域：宿主 + 与它相交的子孙窗口（桌面图标层 / 桌面整理程序等）。
-            // 刻意不加 RDW_UPDATENOW：同步等别的进程（explorer / 桌面整理软件）重绘会把拖动拖卡，
-            // 交给它们自己的消息循环尽快处理即可。
-            RedrawWindow(host, ref update, IntPtr.Zero, RdwInvalidate | RdwAllChildren);
-        }
-    }
-
-    /// <summary>这个窗口现在是不是挂在桌面宿主下面。</summary>
+    /// <summary>窗口现在是否锚定在桌面宿主正上方（顶层、无父窗口）。</summary>
     public static bool IsAttached(IntPtr hwnd)
     {
         if (!OperatingSystem.IsWindows() || hwnd == IntPtr.Zero)
@@ -382,8 +280,10 @@ internal static class DesktopLayer
             return false;
         }
 
-        var parent = GetParent(hwnd);
-        return parent != IntPtr.Zero && IsWindow(parent) && (parent == _host || IsDesktopHost(parent));
+        var host = FindHost();
+        return host != IntPtr.Zero
+               && GetParent(hwnd) == IntPtr.Zero
+               && GetWindow(hwnd, GwHwndNext) == host;
     }
 
     /// <summary>取窗口当前的屏幕坐标（物理像素）。</summary>
@@ -399,7 +299,7 @@ internal static class DesktopLayer
 
     /// <summary>
     /// 切换 <c>WS_EX_NOACTIVATE</c>。静息态置位，点击不抢前台；输入框获得焦点时清零，
-    /// 让键盘消息能送进来。两种状态都不会改变顶层宿主的 Z 序。
+    /// 让键盘消息能送进来。两种状态都不会改变窗口在桌面层的位置。
     /// </summary>
     public static void SetNoActivateStyle(IntPtr hwnd, bool noActivate)
     {
@@ -425,7 +325,7 @@ internal static class DesktopLayer
         }
 
         var style = GetWindowLongPtr(hwnd, GwlExStyle).ToInt64();
-        var desired = style | WsExToolWindow;
+        var desired = (style | WsExToolWindow) & ~WsExAppWindow;
         if (desired != style)
         {
             SetWindowLongPtr(hwnd, GwlExStyle, new IntPtr(desired));
@@ -434,8 +334,8 @@ internal static class DesktopLayer
 
     /// <summary>
     /// 给桌面层里的输入框让出键盘，但<b>不</b>抬升窗口、<b>不</b>抢前台。
-    /// 通过临时AttachThreadInput + SetFocus 把输入焦点交给子窗口；
-    /// 顶层仍是 explorer 的 Progman/WorkerW，它始终垫在普通窗口之下。
+    /// 通过临时 AttachThreadInput + SetFocus 把输入焦点交给挂件窗口；
+    /// 顶层仍是 explorer 的 Progman/WorkerW 之下，绝不会浮到普通窗口上面。
     /// </summary>
     public static void FocusForInput(IntPtr hwnd)
     {
@@ -490,9 +390,6 @@ internal static class DesktopLayer
         }
     }
 
-    private static bool IsDesktopHost(IntPtr hwnd) =>
-        ClassIs(hwnd, WorkerWClass) || ClassIs(hwnd, ProgmanClass);
-
     private static bool ClassIs(IntPtr hwnd, string expected)
     {
         var buffer = new StringBuilder(ClassNameCapacity);
@@ -514,13 +411,16 @@ internal static class DesktopLayer
     private const int GwlExStyle = -20;
     private const long WsChild = 0x40000000;
     private const long WsExToolWindow = 0x00000080;
+    private const long WsExAppWindow = 0x00040000;
     private const long WsExNoActivate = 0x08000000;
+    private const uint GwHwndNext = 2;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
     private const uint SwpFrameChanged = 0x0020;
     private const uint SwpShowWindow = 0x0040;
-    private const uint RdwInvalidate = 0x0001;
-    private const uint RdwAllChildren = 0x0080;
+    private const uint SwpNoOwnerZOrder = 0x0200;
     private const uint SmtoNormal = 0x0000;
     private const int ClassNameCapacity = 64;
 
@@ -529,13 +429,6 @@ internal static class DesktopLayer
     private const string DefViewClass = "SHELLDLL_DefView";
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Point32
-    {
-        public int X;
-        public int Y;
-    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect32
@@ -571,19 +464,13 @@ internal static class DesktopLayer
     private static extern IntPtr GetParent(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+
+    [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
 
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr hWnd, out Rect32 rect);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetClientRect(IntPtr hWnd, out Rect32 rect);
-
-    [DllImport("user32.dll")]
-    private static extern bool ScreenToClient(IntPtr hWnd, ref Point32 point);
-
-    [DllImport("user32.dll")]
-    private static extern bool RedrawWindow(IntPtr hWnd, ref Rect32 lprcUpdate, IntPtr hrgnUpdate, uint flags);
 
     [DllImport("user32.dll")]
     private static extern bool IsWindow(IntPtr hWnd);

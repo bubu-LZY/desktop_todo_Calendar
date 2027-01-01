@@ -69,6 +69,7 @@ public partial class SettingsWindow : Window
         WebDavUserBox.Text = _config.WebDavUsername;
         WebDavPasswordBox.Password = _config.WebDavPassword;
         WebDavDirBox.Text = _config.WebDavDirectory;
+        WebDavPullDirBox.Text = _config.WebDavPullDirectory;
         McpEnabledBox.IsChecked = _config.McpEnabled;
         McpPortBox.Text = _config.McpPort.ToString();
         McpTokenBox.Text = string.IsNullOrWhiteSpace(_config.McpToken) ? _config.ApiToken : _config.McpToken;
@@ -340,7 +341,54 @@ public partial class SettingsWindow : Window
         McpEndpointBox.Text = lines.Count == 1
             ? prefix + lines[0]
             : prefix + Environment.NewLine + string.Join(Environment.NewLine, lines.Select(line => "  " + line));
+
+        RebuildMcpCopyButtons(selected, port);
     }
+
+    /// <summary>
+    /// 每个「启用」的网卡地址各一个复制按钮：一键复制该地址的独立 MCP JSON
+    /// （单个 mcpServers 条目，不合并多个网卡）。没检测到 / 没勾选的网络不显示。
+    /// </summary>
+    private void RebuildMcpCopyButtons(List<LocalAddressCandidate> selected, int port)
+    {
+        McpCopyPanel.Children.Clear();
+        var token = DraftMcpToken();
+        foreach (var candidate in selected)
+        {
+            var captured = candidate;
+            var button = new Button
+            {
+                Content = $"复制 MCP JSON（{KindLabelOf(candidate)}）",
+                Style = (Style)FindResource("ActionButton"),
+                Margin = new Thickness(0, 0, 8, 4),
+                ToolTip = $"http://{captured.Address}:{port}/mcp"
+            };
+            button.Click += (_, _) =>
+            {
+                var text = McpClientConfig.BuildForAddress(captured.Address, port, token);
+                if (Helpers.ClipboardHelper.TrySetText(text))
+                {
+                    Helpers.ToastHelper.Show($"已复制 {KindLabelOf(captured)} 版 MCP JSON（{captured.Address}）", this);
+                }
+                else
+                {
+                    ShowManualCopyFallback(text, $"MCP 配置 JSON（{KindLabelOf(captured)}）");
+                }
+            };
+            McpCopyPanel.Children.Add(button);
+        }
+    }
+
+    /// <summary>按钮上显示的网络标签：组网显示具体软件名（EasyTier / Tailscale…），其余显示网段类型。</summary>
+    private static string KindLabelOf(LocalAddressCandidate candidate) => candidate.Kind switch
+    {
+        LocalAddressKind.Loopback => "本机",
+        LocalAddressKind.Lan => "局域网",
+        LocalAddressKind.Mesh => string.IsNullOrWhiteSpace(candidate.Label) || candidate.Label == "组网地址"
+            ? "组网"
+            : candidate.Label,
+        _ => string.IsNullOrWhiteSpace(candidate.Label) ? "本机" : candidate.Label,
+    };
 
     private void RegenerateMcpToken_Click(object sender, RoutedEventArgs e)
     {
@@ -482,6 +530,13 @@ public partial class SettingsWindow : Window
             WebDavPasswordBox.Password ?? string.Empty,
             (WebDavDirBox.Text ?? string.Empty).Trim());
 
+    /// <summary>拉取目录：留空时回退到备份目录（与旧配置兼容）。</summary>
+    private string CurrentWebDavPullDir()
+    {
+        var pull = (WebDavPullDirBox.Text ?? string.Empty).Trim();
+        return pull.Length > 0 ? pull : (WebDavDirBox.Text ?? string.Empty).Trim();
+    }
+
     private async void TestWebDav_Click(object sender, RoutedEventArgs e)
     {
         TestWebDavButton.IsEnabled = false;
@@ -524,7 +579,7 @@ public partial class SettingsWindow : Window
         WebDavImportStatus.Text = "正在读取远端备份列表…";
         try
         {
-            var entries = await _backupService.ListWebDavBackupsAsync(url, user, password, dir);
+            var entries = await _backupService.ListWebDavBackupsAsync(url, user, password, CurrentWebDavPullDir());
             _webDavBackups = entries;
             WebDavBackupCombo.ItemsSource = entries.Select(entry => entry.DisplayText).ToList();
             if (entries.Count > 0)
@@ -583,7 +638,7 @@ public partial class SettingsWindow : Window
         WebDavImportStatus.Text = replaceExisting ? "正在拉取并覆盖导入…" : "正在拉取并合并导入…";
         try
         {
-            var count = await _backupService.ImportWebDavBackupAsync(entry, replaceExisting, url, user, password, dir);
+            var count = await _backupService.ImportWebDavBackupAsync(entry, replaceExisting, url, user, password, CurrentWebDavPullDir());
             TasksImported?.Invoke();
             WebDavImportStatus.Text = replaceExisting
                 ? $"已覆盖导入 {entry.Name}：共 {count} 条任务。"
@@ -849,6 +904,7 @@ public partial class SettingsWindow : Window
         _config.WebDavUsername = (WebDavUserBox.Text ?? string.Empty).Trim();
         _config.WebDavPassword = WebDavPasswordBox.Password ?? string.Empty;
         _config.WebDavDirectory = (WebDavDirBox.Text ?? string.Empty).Trim();
+        _config.WebDavPullDirectory = (WebDavPullDirBox.Text ?? string.Empty).Trim();
         _config.McpEnabled = McpEnabledBox.IsChecked == true;
         _config.McpPort = mcpPort;
         _config.McpToken = (McpTokenBox.Text ?? string.Empty).Trim();

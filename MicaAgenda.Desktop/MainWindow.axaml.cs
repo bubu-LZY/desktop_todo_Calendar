@@ -355,12 +355,6 @@ public partial class MainWindow : Window
             var holidays = await _holidayService.LoadCachedOrEmbeddedAsync(year);
             _viewModel?.SetHolidays(holidays);
 
-            if (_viewModel is not null)
-            {
-                // 右上角迷你 AI 对话卡片：注入数据与配置，与 MCP 的 AI 工具共用同一套任务执行逻辑。
-                AiPanel.Initialize(_viewModel.Data, _syncRoot, () => _config, OnDataChangedFromApi, CreateHostActions());
-            }
-
             // 先把开机启动相关的诉求落实到本次运行（Windows 专属）。
             ApplyStartupOptions();
 
@@ -636,11 +630,10 @@ public partial class MainWindow : Window
     /// <summary>
     /// 低频桌面层保活巡检（1 秒一次，窗口隐藏时停表）。
     ///
-    /// <para>与旧方案的本质区别：旧方案每 200ms 遍历全系统 Z 序、扫描桌面层窗口、
-    /// 重放样式、发 ShowWindow 还原、还挂前台事件钩子 —— 这是用户感觉卡顿的主要来源。
-    /// 现在窗口是桌面宿主的子窗口，Win+D 不会把它收走，巡检只需一次
-    /// <c>IsWindow + GetParent</c>（见 <see cref="DesktopLayer.EnsureAttached"/>），
-    /// 只有 Explorer 重启 / Avalonia 重建原生窗口时才真正重挂。</para>
+    /// <para>6.1.3 起日历是<b>顶层挂件</b>（锚定在桌面宿主正上方，不再 <c>SetParent</c> 成子窗口）：
+    /// 巡检只需一次 <c>IsWindow + GetParent + GetWindow(GW_HWNDNEXT)</c>
+    /// （见 <see cref="DesktopLayer.EnsureAttached"/>），只有宿主更换、窗口被抬升或遗留子窗口挂载时
+    /// 才真正调一次 <c>SetWindowPos</c> 纠偏；稳态零系统调用，不会造成卡顿，也不会把窗口抬到普通程序之上。</para>
     /// </summary>
     private void StartDesktopLayerWatch()
     {
@@ -733,8 +726,8 @@ public partial class MainWindow : Window
     /// <summary>
     /// 把窗口重新确认在桌面层（幂等、极轻）。
     ///
-    /// 只做三件事：保证挂在桌面宿主下、补回系统按钮裁切、按输入状态维持
-    /// <c>WS_EX_NOACTIVATE</c>。不碰任何顶层 Z 序，因此绝不会把窗口抬到别的程序上面。
+    /// 保证窗口是顶层、没有 <c>WS_CHILD</c>、Z 序紧挨桌面宿主之上；补回系统按钮裁切，
+    /// 并按输入状态维持 <c>WS_EX_NOACTIVATE</c>。绝不把窗口抬到别的程序上面。
     /// </summary>
     private void ReinforceDesktopLayer()
     {
@@ -766,7 +759,7 @@ public partial class MainWindow : Window
         DesktopEmbedService.HideFromTaskbar(hwnd);
 
         // 正在行内输入：保持 WS_EX_NOACTIVATE 摘除，让键盘消息能送进来；
-        // 顶层仍是桌面宿主，不会置顶。
+        // 窗口仍锚定在桌面宿主正上方，不会浮到普通窗口之上。
         if (ShouldHoldTextEntry(hwnd))
         {
             return;
@@ -893,11 +886,7 @@ public partial class MainWindow : Window
             DesktopEmbedService.SuppressAutoRestore = false;
         }
 
-        // 藏起来之后让桌面宿主把原来盖住的区域重画一遍，图标层不会留下我们矩形的空洞。
-        if (hwnd != IntPtr.Zero)
-        {
-            DesktopLayer.RepaintAreaUnderWindow(hwnd);
-        }
+        // 顶层挂件隐藏后由 DWM 自动让下层桌面图标透出来，无需手工 RedrawWindow 补画。
     }
 
     // ===== 设置窗口 =====
@@ -975,7 +964,6 @@ public partial class MainWindow : Window
 
         // 设置窗里也可能改了这一项，顶栏按钮文案 / 颜色跟着同步。
         UpdateLockButton();
-        UpdateAiButton();
 
         // 重新确认桌面层（只支持桌面层，没有置顶/置底切换）。
         ApplyDesktopEmbed();
@@ -1674,8 +1662,6 @@ public partial class MainWindow : Window
 
     private void DisposeServices()
     {
-        _aiDismissHook.Dispose();
-
         // 逐个兜底释放：任一服务 Dispose 抛异常都不能影响其余资源清理。
         TryDispose(() => _apiServer?.Dispose(), "ApiServer");
         _apiServer = null;
@@ -1707,68 +1693,6 @@ public partial class MainWindow : Window
 
     private void Today_Click(object? sender, RoutedEventArgs e) => _viewModel?.GoToday();
     private void Settings_Click(object? sender, RoutedEventArgs e) => OpenSettings();
-
-    /// <summary>点击 AI 按钮：切换右上角迷你对话覆盖层的显示状态。</summary>
-    private void AiChat_Click(object? sender, RoutedEventArgs e) => SetAiPanelOpen(!AiPanel.IsVisible);
-
-    /// <summary>点击透明背板（面板外的任意位置）：收起 AI 对话面板，并吃掉本次点击避免触发窗口拖动。</summary>
-    private void AiBackdrop_PointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        e.Handled = true;
-        SetAiPanelOpen(false);
-    }
-
-    /// <summary>
-    /// 显示/隐藏 AI 对话覆盖层。打开时把键盘焦点落进输入框 —— 覆盖层在主窗口内，
-    /// 普通控件焦点正常，点开即可直接打字。
-    /// </summary>
-    private void SetAiPanelOpen(bool open)
-    {
-        if (AiPanel is null)
-        {
-            return;
-        }
-
-        AiPanel.IsVisible = open;
-        if (AiBackdrop is not null)
-        {
-            AiBackdrop.IsVisible = open;
-        }
-
-        if (open)
-        {
-            // 嵌入桌面下窗口带 WS_EX_NOACTIVATE，键盘消息根本送不进来，光 Focus() 打不进字；
-            // 必须先 BeginTextEntry 放开激活，再聚焦（与 FocusInlineTextBox 同一套流程，双次兜底）。
-            void TryFocus()
-            {
-                BeginTextEntry();
-                AiPanel.FocusInput();
-            }
-
-            Dispatcher.UIThread.Post(TryFocus, DispatcherPriority.Loaded);
-            Dispatcher.UIThread.Post(TryFocus, DispatcherPriority.Background);
-
-            // 装全局鼠标钩子：点窗口外的桌面 / 其他应用也能关掉面板
-            //（窗口内的点击由 AiBackdrop 负责，钩子负责背板够不到的外部）。
-            _aiDismissHook.Install(OnAiOutsideClick);
-        }
-        else
-        {
-            _aiDismissHook.Uninstall();
-        }
-    }
-
-    /// <summary>钩子回调：按下的位置在 AI 面板和 AI 按钮之外（含程序外的桌面）就收起面板。</summary>
-    private void OnAiOutsideClick(Avalonia.PixelPoint screen)
-    {
-        // 点在面板内 = 正常交互；点在 AI 按钮上 = 按钮自己的 Click 负责切换，钩子都不插手。
-        if (IsScreenPointInside(AiPanel, screen) || IsScreenPointInside(AiButton, screen))
-        {
-            return;
-        }
-
-        SetAiPanelOpen(false);
-    }
 
     /// <summary>屏幕像素坐标是否落在某控件当前占据的矩形内。</summary>
     private static bool IsScreenPointInside(Visual? visual, Avalonia.PixelPoint screen)
@@ -1921,26 +1845,10 @@ public partial class MainWindow : Window
         }
 
         UpdateLockButton();
-        UpdateAiButton();
     }
 
     /// <summary>启动时的窗口记忆是否已成功应用（构造函数里可能因平台未就绪而推迟到 OnOpened）。</summary>
     private bool _startupBoundsApplied;
-
-    /// <summary>AI 顶栏按钮只在「启用 AI 助手」时显示；关闭时同时收起可能还开着的对话面板。</summary>
-    private void UpdateAiButton()
-    {
-        if (AiButton is null)
-        {
-            return;
-        }
-
-        AiButton.IsVisible = _config.AiEnabled;
-        if (!_config.AiEnabled)
-        {
-            SetAiPanelOpen(false);
-        }
-    }
 
     /// <summary>
     /// 用 <see cref="ThemeCatalog.All"/> 填充主题下拉框。
@@ -2955,7 +2863,15 @@ public partial class MainWindow : Window
         // 以前这里没有落盘：格子里加完任务要等下一次别的改动才写文件。
         if (!string.IsNullOrWhiteSpace(title))
         {
-            _viewModel?.AddTask(cell.Date, title, leads, time);
+            // 「复习」开关勾上：首学任务 + 自动排到 D+1/3/8/21 的四条复习任务。
+            if (cell.DraftIsReview)
+            {
+                _viewModel?.AddReviewTask(cell.Date, title, leads, time);
+            }
+            else
+            {
+                _viewModel?.AddTask(cell.Date, title, leads, time);
+            }
             _ = SaveAsync();
         }
     }
@@ -3549,9 +3465,9 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// Windows 下的缩放实现：全程用 Win32 物理像素（GetWindowRect / SetWindowPos）。
-    /// 屏幕坐标以光标位置为准，增量 = 当前光标 − 按下时光标；
-    /// 拖右边 / 下边时向外拖（dx、dy 为正）尺寸变大，向内拖变小 —— 方向由坐标差直接决定，
-    /// 不再经过 Avalonia 在 WS_CHILD 子窗口上的 Position / PointToScreen 换算。
+    /// 与系统原生缩放同款「绝对锚定」：被拖的那条边直接等于当前光标位置 ——
+    /// 往外拉变大、往里推变小、边始终贴着鼠标走，不再用「按下时刻的坐标差」做增量
+    /// （增量式在坐标换算误差与最小尺寸钳制之后会出现边不跟手、方向忽大忽小的观感）。
     /// </summary>
     private void ApplyShellResizeWin32(PixelPoint pointer)
     {
@@ -3562,58 +3478,48 @@ public partial class MainWindow : Window
         }
 
         var scale = RenderScaling > 0 ? RenderScaling : 1;
-        var dx = pointer.X - _shellDragPointerOrigin.X;
-        var dy = pointer.Y - _shellDragPointerOrigin.Y;
-
         var origin = _shellDragWindowOriginPx;
-        var originWidth = Math.Max(1, origin.Right - origin.Left);
-        var originHeight = Math.Max(1, origin.Bottom - origin.Top);
         var minW = Math.Max(1, (int)Math.Round(MinWindowWidth * scale));
         var minH = Math.Max(1, (int)Math.Round(MinWindowHeight * scale));
 
-        var x = origin.Left;
-        var y = origin.Top;
-        var w = originWidth;
-        var h = originHeight;
+        // 四条边各自独立锚定：拖哪条边，哪条边就落在当前光标处；未拖动的边保持原位。
+        var left = origin.Left;
+        var top = origin.Top;
+        var right = origin.Right;
+        var bottom = origin.Bottom;
 
         if ((_shellDragEdge & WindowEdge.East) != 0)
         {
-            w = Math.Max(minW, originWidth + dx);
+            // 右边跟随光标；光标越过左边界时钳到最小宽度（与原生行为一致）
+            right = Math.Max(origin.Left + minW, pointer.X);
         }
 
         if ((_shellDragEdge & WindowEdge.South) != 0)
         {
-            h = Math.Max(minH, originHeight + dy);
+            bottom = Math.Max(origin.Top + minH, pointer.Y);
         }
 
         if ((_shellDragEdge & WindowEdge.West) != 0)
         {
-            w = Math.Max(minW, originWidth - dx);
-            x = origin.Right - w;
+            // 左边跟随光标；窗口右边缘固定，宽度不足最小值时钳住
+            left = Math.Min(origin.Right - minW, pointer.X);
         }
 
         if ((_shellDragEdge & WindowEdge.North) != 0)
         {
-            h = Math.Max(minH, originHeight - dy);
-            y = origin.Bottom - h;
+            top = Math.Min(origin.Bottom - minH, pointer.Y);
         }
 
-        // 记下移动前的屏幕矩形：移动 / 缩放后要让桌面宿主重画露出来的那条区域，
-        // 否则下层桌面图标层（含酷呆桌面这类接管图标层的软件）可能在边界留下没重绘的残片。
-        GetWindowRect(hwnd, out var beforeRect);
+        var x = left;
+        var y = top;
+        var w = Math.Max(minW, right - left);
+        var h = Math.Max(minH, bottom - top);
 
-        // 子窗口的 SetWindowPos 坐标相对父窗口客户区：把屏幕坐标的左上角换算成父客户区坐标
-        var topLeft = new NativePoint { X = x, Y = y };
-        var parent = GetParent(hwnd);
-        if (parent != IntPtr.Zero)
-        {
-            MapWindowPoints(IntPtr.Zero, parent, ref topLeft, 1);
-        }
-
-        SetWindowPos(hwnd, IntPtr.Zero, topLeft.X, topLeft.Y, w, h,
+        // 记下移动前的屏幕矩形：6.1.2 及更早版本把它换算成父客户区坐标后靠
+        // DesktopLayer.RepaintExposedArea 补画暴露细条；6.1.3 起窗口改为顶层挂件，
+        // 由 DWM 统一合成，SetWindowPos 直接用屏幕坐标即可，不再需要父窗口换算与手工刷新。
+        SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h,
             SwpNoZOrder | SwpNoActivate | SwpNoOwnerZOrder);
-
-        DesktopLayer.RepaintExposedArea(hwnd, new IntRect(beforeRect.Left, beforeRect.Top, beforeRect.Right, beforeRect.Bottom));
 
         // 同步 Avalonia 的逻辑尺寸：否则布局仍按旧的 Width / Height 约束，内容不会跟着缩放
         var dipW = w / scale;
@@ -3630,9 +3536,9 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Windows 下的移动：与缩放同样全程用 Win32 物理像素（GetWindowRect + SetWindowPos），
-    /// 并把屏幕坐标换算成父窗口客户区坐标 —— 挂在桌面宿主下（WS_CHILD）时，
-    /// 副屏负坐标 / 宿主原点非 (0,0) 的场景不会出现偏移。
+    /// Windows 下的移动：与缩放同样全程用 Win32 物理像素（GetWindowRect + SetWindowPos）。
+    /// 6.1.3 起窗口是顶层挂件，坐标直接就是屏幕坐标，无需父客户区换算，
+    /// 也不再需要手动让桌面宿主重画暴露区域（DWM 负责顶层窗口的合成与暴露重绘）。
     /// </summary>
     private bool TryApplyShellMoveWin32(PixelPoint pointer)
     {
@@ -3645,24 +3551,8 @@ public partial class MainWindow : Window
         var x = _shellDragWindowOriginPx.Left + pointer.X - _shellDragPointerOrigin.X;
         var y = _shellDragWindowOriginPx.Top + pointer.Y - _shellDragPointerOrigin.Y;
 
-        // 同缩放：移动前记下屏幕矩形，移动后让桌面宿主重画旧位置露出来的区域。
-        GetWindowRect(hwnd, out var beforeRect);
-
-        var topLeft = new NativePoint { X = x, Y = y };
-        var parent = GetParent(hwnd);
-        if (parent != IntPtr.Zero)
-        {
-            MapWindowPoints(IntPtr.Zero, parent, ref topLeft, 1);
-        }
-
-        var moved = SetWindowPos(hwnd, IntPtr.Zero, topLeft.X, topLeft.Y, 0, 0,
+        return SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0,
             SwpNoSize | SwpNoZOrder | SwpNoActivate);
-        if (moved)
-        {
-            DesktopLayer.RepaintExposedArea(hwnd, new IntRect(beforeRect.Left, beforeRect.Top, beforeRect.Right, beforeRect.Bottom));
-        }
-
-        return moved;
     }
 
     private const uint SwpNoSize = 0x0001;
@@ -3697,12 +3587,6 @@ public partial class MainWindow : Window
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetParent(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern int MapWindowPoints(IntPtr hWndFrom, IntPtr hWndTo, ref NativePoint lpPoints, uint cPoints);
 
     private bool TryGetCursorScreenPoint(out PixelPoint point)
     {

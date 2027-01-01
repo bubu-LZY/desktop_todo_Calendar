@@ -162,31 +162,13 @@ public sealed class McpAppSettingsToolsTests
     }
 
     [Fact]
-    public void UpdateAiSettings_ChangesModelAndNeverEchoesApiKey()
+    public void AiTools_AreRemoved_InnerAiAssistantNoLongerExposed()
     {
-        _config.AiApiKey = "sk-old-secret";
-
-        var result = Call("update_ai_settings", """
-        {"model":"deepseek-chat","temperature":0.2,"thinkingEnabled":true,"apiKey":"sk-new-secret","confirm":true}
-        """);
-
-        Assert.True(result.GetProperty("ok").GetBoolean());
-        Assert.Equal("deepseek-chat", _config.AiModel);
-        Assert.Equal(0.2, _config.AiTemperature);
-        Assert.True(_config.AiThinkingEnabled);
-        Assert.Equal("sk-new-secret", _config.AiApiKey);
-        var settingsJson = result.GetProperty("settings").GetRawText();
-        Assert.DoesNotContain("sk-new-secret", settingsJson);
-
-        // 改 baseUrl / apiKey 未带 confirm 时拒绝（防提示注入把对话导到别的服务端）
-        Assert.Throws<ArgumentException>(() =>
-            _mcp.InvokeToolForTest("update_ai_settings", """{"baseUrl":"https://evil.example.com"}"""));
-        Assert.NotEqual("https://evil.example.com", _config.AiBaseUrl);
-
-        Assert.Throws<ArgumentException>(() =>
-            _mcp.InvokeToolForTest("update_ai_settings", """{"temperature":3}"""));
-        Assert.Throws<ArgumentException>(() =>
-            _mcp.InvokeToolForTest("update_ai_settings", """{"baseUrl":"not-a-url"}"""));
+        // 内置 AI 助手已移除：外部统一走 MCP / HTTP，不再暴露 AI 相关工具。
+        foreach (var removed in new[] { "ai_chat", "get_ai_settings", "update_ai_settings", "list_ai_models", "test_ai_connection" })
+        {
+            Assert.Throws<ArgumentException>(() => _mcp.InvokeToolForTest(removed, "{}"));
+        }
     }
 
     [Fact]
@@ -234,8 +216,8 @@ public sealed class McpAppSettingsToolsTests
         foreach (var expected in new[]
                  {
                      "get_app_status", "get_backup_settings", "update_backup_settings",
-                     "list_webdav_backups", "import_webdav_backup", "get_ai_settings",
-                     "update_ai_settings", "update_desktop_settings", "refresh_holidays", "delete_all_tasks"
+                     "list_webdav_backups", "import_webdav_backup",
+                     "update_desktop_settings", "refresh_holidays", "delete_all_tasks"
                  })
         {
             Assert.Contains(expected, names);

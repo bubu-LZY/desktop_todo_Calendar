@@ -7,9 +7,10 @@ namespace MicaAgenda.App.Services;
 /// <summary>
 /// 桌面挂件 Win32 外观辅助（WPF 遗留宿主）。
 ///
-/// <para>真正的桌面层由 <see cref="DesktopLayer"/> 负责：把窗口 <c>SetParent</c> 到桌面宿主
-/// （带 <c>SHELLDLL_DefView</c> 的 WorkerW / Progman），贴在壁纸之上、普通窗口之下。
-/// 本类<b>不再</b>管理 Z 序，不设 <c>HWND_BOTTOM</c>，不装前台事件钩子，
+/// <para>真正的桌面层由 <see cref="DesktopLayer"/> 负责：窗口保持顶层，用 SetWindowPos
+/// 锚定在带 <c>SHELLDLL_DefView</c> 的 WorkerW / Progman 正上方，贴在壁纸与桌面图标之上、
+/// 普通窗口之下。6.1.3 起不再 SetParent 成子窗口，彻底消除分层子窗口与图标层的边框合成冲突。</para>
+/// <para>本类<b>不再</b>管理 Z 序，不设 <c>HWND_BOTTOM</c>，不装前台事件钩子，
 /// 也不做高频全系统 Z 序扫描 —— 那些是旧版卡顿和「点击后浮起 / 置顶」的根源。</para>
 /// </summary>
 public static class DesktopEmbedService

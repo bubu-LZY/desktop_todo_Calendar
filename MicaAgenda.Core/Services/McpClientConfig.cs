@@ -20,6 +20,14 @@ public static class McpClientConfig
     public static string Build(string address, int port, string? token)
         => Build([address], port, token);
 
+    /// <summary>
+    /// 单地址版本：JSON 里只有 <c>desktop_todo_Calendar</c> 一个条目，绝不会把多个网卡
+    /// 合并成一个多 server 配置（一次复制多个条目会让客户端重复接入同一个功能）。
+    /// 每个网卡地址各复制各的 —— 要哪个网络的版本就复制哪个。
+    /// </summary>
+    public static string BuildForAddress(string address, int port, string? token)
+        => Build([string.IsNullOrWhiteSpace(address) ? "127.0.0.1" : address.Trim()], port, token);
+
     public static string Build(IReadOnlyList<string> addresses, int port, string? token)
     {
         var servers = new Dictionary<string, object?>();

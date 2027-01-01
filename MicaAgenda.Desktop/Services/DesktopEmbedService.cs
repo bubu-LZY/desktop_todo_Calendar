@@ -86,8 +86,8 @@ public static class DesktopEmbedService
 
     /// <summary>
     /// 按进程找本程序的 Avalonia 主窗。
-    /// 挂在桌面宿主下之后窗口是子窗口，<c>EnumWindows</c> 枚举不到，
-    /// 所以还要在桌面宿主的子窗口里找一遍。
+    /// 6.1.3 起窗口是锚定在桌面宿主正上方的顶层窗口，<c>EnumWindows</c> 直接就能找到；
+    /// 保留桌面宿主子窗口的兜底扫描，兼容从旧版本升级后尚未完成迁移的瞬间。
     /// </summary>
     public static IntPtr FindOwnMainWindow()
     {

@@ -383,7 +383,11 @@ public sealed class BackupService : IDisposable
     public Task<List<WebDavBackupEntry>> ListWebDavBackupsAsync()
     {
         var config = _configProvider();
-        return ListWebDavBackupsAsync(config.WebDavUrl, config.WebDavUsername, config.WebDavPassword, config.WebDavDirectory);
+        // 拉取目录与备份目录分开配置：留空时沿用备份目录，兼容旧配置
+        var pullDir = string.IsNullOrWhiteSpace(config.WebDavPullDirectory)
+            ? config.WebDavDirectory
+            : config.WebDavPullDirectory;
+        return ListWebDavBackupsAsync(config.WebDavUrl, config.WebDavUsername, config.WebDavPassword, pullDir);
     }
 
     /// <summary>按面板当前填写的值列出远端备份（不必先保存配置）。</summary>
@@ -399,8 +403,11 @@ public sealed class BackupService : IDisposable
     public async Task<int> ImportWebDavBackupAsync(WebDavBackupEntry entry, bool replaceExisting = false)
     {
         var config = _configProvider();
+        var pullDir = string.IsNullOrWhiteSpace(config.WebDavPullDirectory)
+            ? config.WebDavDirectory
+            : config.WebDavPullDirectory;
         return await ImportWebDavBackupAsync(
-            entry, replaceExisting, config.WebDavUrl, config.WebDavUsername, config.WebDavPassword, config.WebDavDirectory);
+            entry, replaceExisting, config.WebDavUrl, config.WebDavUsername, config.WebDavPassword, pullDir);
     }
 
     /// <summary>按面板当前填写的值从 WebDAV 拉取指定备份并导入。</summary>

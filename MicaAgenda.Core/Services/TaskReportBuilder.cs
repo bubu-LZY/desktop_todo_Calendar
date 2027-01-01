@@ -74,6 +74,15 @@ public enum ReportDialect
     LarkMd
 }
 
+/// <summary>统计区间内某一天的到期 / 完成 / 新建数量，供 HTML 报告的折线图使用。</summary>
+public sealed class ReportDayPoint
+{
+    public DateOnly Date { get; set; }
+    public int Due { get; set; }
+    public int Completed { get; set; }
+    public int Created { get; set; }
+}
+
 /// <summary>一次统计周期的任务完成情况快照。</summary>
 public sealed class TaskReport
 {
@@ -119,8 +128,15 @@ public sealed class TaskReport
     /// <summary>至今未完成且已逾期的。</summary>
     public List<ReportTaskLine> Overdue { get; } = new();
 
+    /// <summary>按日排列的到期 / 完成 / 新建数量，供 HTML 报告的趋势图使用。</summary>
+    public List<ReportDayPoint> Daily { get; } = new();
+
     public string PeriodLabel => $"{PeriodStart:yyyy-MM-dd} ~ {PeriodEnd:yyyy-MM-dd}";
-    public string KindLabel => IsMonthly ? "月报" : "周报";
+
+    /// <summary>自定义区间标题（如「区间报告」）；为空时用「周报 / 月报」。</summary>
+    public string? CustomLabel { get; set; }
+
+    public string KindLabel => CustomLabel ?? (IsMonthly ? "月报" : "周报");
 }
 
 /// <summary>
@@ -129,15 +145,18 @@ public sealed class TaskReport
 /// </summary>
 public static class TaskReportBuilder
 {
-    private const int TopCount = 3;
-    private const int OpenLimit = 10;
+    // 明细上限：定时报告与 MCP 共用同一份统计结果，尽量给足信息量，
+    // 由推送侧按渠道字节上限分段、由 MCP 侧按 limit 参数裁剪。
+    private const int TopCount = 10;
+    private const int OpenLimit = 50;
 
     public static TaskReport Build(
         CalendarData data,
         object syncRoot,
         DateOnly periodStart,
         DateOnly today,
-        bool isMonthly)
+        bool isMonthly,
+        int? limit = null)
     {
         List<CalendarTask> snapshot;
         lock (syncRoot)
@@ -145,6 +164,8 @@ public static class TaskReportBuilder
             snapshot = data.Tasks.ToList();
         }
 
+        var topCount = Math.Clamp(limit ?? TopCount, 1, 200);
+        var openLimit = Math.Clamp(limit ?? OpenLimit, 1, 200);
         var now = DateTimeOffset.Now;
         var report = new TaskReport
         {
@@ -175,14 +196,14 @@ public static class TaskReportBuilder
             .OrderByDescending(t => t.GetCompletionDuration()!.Value)
             .ToList();
 
-        report.Longest.AddRange(timed.Take(TopCount).Select(t => ToLine(t, today)));
-        report.Fastest.AddRange(timed.AsEnumerable().Reverse().Take(TopCount).Select(t => ToLine(t, today)));
+        report.Longest.AddRange(timed.Take(topCount).Select(t => ToLine(t, today)));
+        report.Fastest.AddRange(timed.AsEnumerable().Reverse().Take(topCount).Select(t => ToLine(t, today)));
 
         report.LateCompleted.AddRange(completedInPeriod
             .Where(t => t.IsCompletedLate())
             .OrderByDescending(t => t.GetCompletedLateDays())
             .ThenBy(t => t.Date)
-            .Take(OpenLimit)
+            .Take(openLimit)
             .Select(t => ToLine(t, today)));
 
         var openTasks = snapshot
@@ -195,12 +216,12 @@ public static class TaskReportBuilder
         report.OpenCount = openTasks.Count;
         report.OverdueCount = openTasks.Count(t => t.IsOverdue(today));
 
-        report.StillOpen.AddRange(openTasks.Take(OpenLimit).Select(t => ToLine(t, today)));
+        report.StillOpen.AddRange(openTasks.Take(openLimit).Select(t => ToLine(t, today)));
         report.Overdue.AddRange(openTasks
             .Where(t => t.IsOverdue(today))
             .OrderByDescending(t => t.GetOverdueDays(today))
             .ThenBy(t => t.Date)
-            .Take(OpenLimit)
+            .Take(openLimit)
             .Select(t => ToLine(t, today)));
 
         report.AverageDuration = timed.Count == 0
@@ -208,6 +229,19 @@ public static class TaskReportBuilder
             : TimeSpan.FromTicks((long)timed
                 .Select(t => t.GetCompletionDuration()!.Value.Ticks)
                 .Average());
+
+        // 按日趋势：一条序列同时支撑 HTML 报告的折线图，口径与上面的总览完全一致。
+        for (var day = periodStart; day <= today; day = day.AddDays(1))
+        {
+            report.Daily.Add(new ReportDayPoint
+            {
+                Date = day,
+                Due = dueInPeriod.Count(t => t.Date == day),
+                Completed = completedInPeriod.Count(t =>
+                    DateOnly.FromDateTime(t.CompletedAt!.Value.LocalDateTime) == day),
+                Created = snapshot.Count(t => t.CreatedDate == day)
+            });
+        }
 
         return report;
     }
@@ -239,6 +273,7 @@ public static class TaskReportBuilder
     {
         var sb = new StringBuilder();
         sb.AppendLine($"【桌面日历 · {report.KindLabel}】{report.PeriodLabel}");
+        sb.AppendLine($"生成时间：{DateTime.Now:yyyy-MM-dd HH:mm}");
         sb.AppendLine();
 
         sb.AppendLine("📊 总览");
@@ -249,7 +284,23 @@ public static class TaskReportBuilder
             ? "平均完成用时：暂无数据"
             : $"平均完成用时：{TimeText.FormatDuration(report.AverageDuration.Value)}");
         sb.AppendLine($"至今未完成 {report.OpenCount} 项 · 其中逾期 {report.OverdueCount} 项");
+        sb.AppendLine($"期间超时完成 {report.LateCompleted.Count} 项");
         sb.AppendLine();
+
+        if (report.Daily.Count > 0)
+        {
+            sb.AppendLine("📈 每日趋势（到期 / 完成 / 新建 / 累计完成率）");
+            var cumDue = 0;
+            var cumCompleted = 0;
+            foreach (var day in report.Daily)
+            {
+                cumDue += day.Due;
+                cumCompleted += day.Completed;
+                var cumRate = cumDue == 0 ? "—" : $"{(double)cumCompleted / cumDue * 100:F0}%";
+                sb.AppendLine($"{day.Date:MM/dd}：到期 {day.Due} · 完成 {day.Completed} · 新建 {day.Created} · 累计完成率 {cumRate}");
+            }
+            sb.AppendLine();
+        }
 
         if (report.Longest.Count > 0)
         {
@@ -257,7 +308,7 @@ public static class TaskReportBuilder
             AppendLines(sb, report.Longest, line =>
             {
                 var late = line.LateDays > 0 ? $"（超时 {line.LateDays} 天完成）" : string.Empty;
-                return $"{line.DurationText}{late}";
+                return $"{line.DurationText}{late} · 计划 {line.Date:MM/dd}";
             });
             sb.AppendLine();
         }
@@ -265,7 +316,7 @@ public static class TaskReportBuilder
         if (report.Fastest.Count > 0)
         {
             sb.AppendLine("⚡ 完成最快");
-            AppendLines(sb, report.Fastest, line => line.DurationText);
+            AppendLines(sb, report.Fastest, line => $"{line.DurationText} · 计划 {line.Date:MM/dd}");
             sb.AppendLine();
         }
 
@@ -291,12 +342,18 @@ public static class TaskReportBuilder
         {
             sb.AppendLine($"🚨 逾期未完成（{report.OverdueCount} 项）");
             AppendLines(sb, report.Overdue, line => $"计划 {line.Date:MM/dd} · 逾期 {line.OverdueDays} 天");
+            sb.AppendLine();
         }
 
         if (report.CompletedCount == 0 && report.OpenCount == 0)
         {
             sb.AppendLine("本周期内没有任何任务记录。");
         }
+
+        sb.AppendLine("📐 口径说明");
+        sb.AppendLine("· 完成率 = 期间到期且已完成 ÷ 期间到期；期间实际完成含补做的历史任务。");
+        sb.AppendLine("· 「还有 N 天到期 / 已逾期 N 天」按任务自己的计划日期算，跨过当日 24:00 才算逾期。");
+        sb.AppendLine("· 至今未完成 / 逾期为当前全量快照，不限本统计周期。");
 
         return sb.ToString().TrimEnd();
     }
@@ -402,7 +459,24 @@ public static class TaskReportBuilder
         }
 
         blocks.Add(new Quote($"至今未完成 **{report.OpenCount}** 项，其中逾期 **{report.OverdueCount}** 项"));
+        blocks.Add(new Quote($"期间超时完成 **{report.LateCompleted.Count}** 项"));
         blocks.Add(new Gap());
+
+        if (report.Daily.Count > 0)
+        {
+            blocks.Add(new Heading(2, "📈 每日趋势"));
+            var cumDue = 0;
+            var cumCompleted = 0;
+            foreach (var day in report.Daily)
+            {
+                cumDue += day.Due;
+                cumCompleted += day.Completed;
+                var cumRate = cumDue == 0 ? "—" : $"{(double)cumCompleted / cumDue * 100:F0}%";
+                blocks.Add(new Paragraph(
+                    $"{day.Date:MM/dd}：到期 **{day.Due}** · 完成 **{day.Completed}** · 新建 **{day.Created}** · 累计完成率 **{cumRate}**"));
+            }
+            blocks.Add(new Gap());
+        }
 
         if (report.Longest.Count > 0)
         {
@@ -470,8 +544,73 @@ public static class TaskReportBuilder
             blocks.Add(new Paragraph("本周期内没有任何任务记录。"));
         }
 
+        blocks.Add(new Gap());
+        blocks.Add(new Heading(2, "📐 口径说明"));
+        blocks.Add(new Paragraph("完成率 = 期间到期且已完成 ÷ 期间到期；期间实际完成含补做的历史任务。"));
+        blocks.Add(new Paragraph("「还有 N 天到期 / 已逾期 N 天」按任务自己的计划日期算，跨过当日 24:00 才算逾期。"));
+        blocks.Add(new Paragraph("至今未完成 / 逾期为当前全量快照，不限本统计周期。"));
+
         return blocks;
     }
+
+    /// <summary>
+    /// 转成结构化数据（供 MCP 的 <c>get_task_report</c> 返回 JSON）。
+    /// 第三方 Agent 可直接据此画饼图 / 折线图 / 柱状图，无需再解析文本。
+    /// </summary>
+    public static object ToStructuredData(TaskReport report) => new
+    {
+        kind = report.KindLabel,
+        isMonthly = report.IsMonthly,
+        periodStart = report.PeriodStart.ToString("yyyy-MM-dd"),
+        periodEnd = report.PeriodEnd.ToString("yyyy-MM-dd"),
+        periodLabel = report.PeriodLabel,
+        summary = new
+        {
+            dueCount = report.DueCount,
+            dueCompletedCount = report.DueCompletedCount,
+            dueCompletionRate = Math.Round(report.DueCompletionRate * 100, 2),
+            createdCount = report.CreatedCount,
+            completedCount = report.CompletedCount,
+            averageDurationText = report.AverageDuration is { } avg
+                ? TimeText.FormatDuration(avg)
+                : "暂无数据",
+            openCount = report.OpenCount,
+            overdueCount = report.OverdueCount,
+            lateCompletedCount = report.LateCompleted.Count
+        },
+        daily = report.Daily.Select(d => new
+        {
+            date = d.Date.ToString("yyyy-MM-dd"),
+            due = d.Due,
+            completed = d.Completed,
+            created = d.Created
+        }).ToArray(),
+        longest = ToLines(report.Longest),
+        fastest = ToLines(report.Fastest),
+        lateCompleted = ToLines(report.LateCompleted),
+        stillOpen = ToLines(report.StillOpen),
+        overdue = ToLines(report.Overdue),
+        notes = new[]
+        {
+            "完成率 = 期间到期且已完成 ÷ 期间到期；期间实际完成含补做的历史任务。",
+            "「还有 N 天到期 / 已逾期 N 天」按任务自己的计划日期算，跨过当日 24:00 才算逾期。",
+            "至今未完成 / 逾期为当前全量快照，不限本统计周期。"
+        }
+    };
+
+    private static object[] ToLines(IReadOnlyList<ReportTaskLine> lines) => lines
+        .Select(l => (object)new
+        {
+            title = string.IsNullOrWhiteSpace(l.Title) ? "(无标题)" : l.Title,
+            date = l.Date.ToString("yyyy-MM-dd"),
+            durationText = l.DurationText,
+            overdueDays = l.OverdueDays,
+            dueOffsetDays = l.DueOffsetDays,
+            delayText = l.DelayText,
+            lateDays = l.LateDays,
+            completedAt = l.CompletedAt?.ToString("yyyy-MM-dd HH:mm")
+        })
+        .ToArray();
 
     /// <summary>
     /// 把用户可控的标题转成该方言下的安全文本。

@@ -63,6 +63,29 @@ public sealed class CalendarTask
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? SeriesId { get; set; }
 
+    // ===== 复习任务（间隔复习：首学后 D+1 / D+3 / D+8 / D+21 各复习一次）=====
+
+    /// <summary>
+    /// 复习节点相对首学日的偏移天数（首学当天记 D+0，复习发生在 +1/+3/+8/+21 天）。
+    /// 修改顺序请同步 <see cref="ReviewOffsets"/> 与 UI 文案。
+    /// </summary>
+    public static readonly IReadOnlyList<int> ReviewOffsets = [1, 3, 8, 21];
+
+    /// <summary>
+    /// 本条复习任务所属「首学任务」的 Id；null = 普通任务（不是复习任务）。
+    /// 与周期任务的 SeriesId 类似：指向系列里第一条（首学）任务，方便按组删除 / 高亮。
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? ReviewOfId { get; set; }
+
+    /// <summary>本条复习任务是第几次复习节点（D+几）。只有 <see cref="ReviewOfId"/> 非 null 时有意义。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ReviewOffsetDays { get; set; }
+
+    /// <summary>是否是自动生成的复习任务（由「添加复习任务」入口创建）。</summary>
+    [JsonIgnore]
+    public bool IsReviewTask => ReviewOfId is not null;
+
     /// <summary>是否是周期任务的源任务（系列根）。</summary>
     [JsonIgnore]
     public bool IsRecurringMaster => Recurrence != RecurrenceFrequency.None;

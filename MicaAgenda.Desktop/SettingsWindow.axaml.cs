@@ -11,6 +11,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Input.Platform;
 using Avalonia.Platform.Storage;
 using MicaAgenda.App.Helpers;
 using MicaAgenda.App.Models;
@@ -99,6 +100,7 @@ public partial class SettingsWindow : Window
         WebDavUserBox.Text = _config.WebDavUsername;
         WebDavPasswordBox.Text = _config.WebDavPassword;
         WebDavDirBox.Text = _config.WebDavDirectory;
+        WebDavPullDirBox.Text = _config.WebDavPullDirectory;
         McpEnabledBox.IsChecked = _config.McpEnabled;
         McpPortBox.Text = _config.McpPort.ToString();
         McpTokenBox.Text = string.IsNullOrWhiteSpace(_config.McpToken) ? _config.ApiToken : _config.McpToken;
@@ -311,7 +313,48 @@ public partial class SettingsWindow : Window
         McpEndpointBox.Text = lines.Count == 1
             ? prefix + lines[0]
             : prefix + Environment.NewLine + string.Join(Environment.NewLine, lines.Select(line => "  " + line));
+
+        RebuildMcpCopyButtons(selected, port);
     }
+
+    /// <summary>
+    /// 每个「启用」的网卡地址各生成一个复制按钮：复制的是这个地址的独立 MCP JSON
+    /// （单个 mcpServers 条目），点一下直接进剪贴板，不弹窗、不把多个网卡合并。
+    /// 没检测到 / 没勾选的网络不显示按钮。
+    /// </summary>
+    private void RebuildMcpCopyButtons(List<LocalAddressCandidate> selected, int port)
+    {
+        McpCopyPanel.Children.Clear();
+        var token = DraftMcpToken();
+        foreach (var candidate in selected)
+        {
+            var captured = candidate;
+            var button = new Button
+            {
+                // 「EasyTier 版 / Tailscale 版 / 局域网 版 / 本机 版」直接写在按钮上
+                Content = $"复制 MCP JSON（{KindLabelOf(candidate)}）",
+                Classes = { "actionButton" },
+                Margin = new Thickness(0, 0, 8, 4)
+            };
+            ToolTip.SetTip(button, $"http://{captured.Address}:{port}/mcp");
+            button.Click += async (_, _) =>
+                await CopyToClipboardAsync(
+                    McpClientConfig.BuildForAddress(captured.Address, port, token),
+                    $"MCP 配置 JSON（{KindLabelOf(captured)} · {captured.Address}）");
+            McpCopyPanel.Children.Add(button);
+        }
+    }
+
+    /// <summary>按钮上显示的网络标签：组网显示具体软件名（EasyTier / Tailscale…），其余显示 网段类型。</summary>
+    private static string KindLabelOf(LocalAddressCandidate candidate) => candidate.Kind switch
+    {
+        LocalAddressKind.Loopback => "本机",
+        LocalAddressKind.Lan => "局域网",
+        LocalAddressKind.Mesh => string.IsNullOrWhiteSpace(candidate.Label) || candidate.Label == "组网地址"
+            ? "组网"
+            : candidate.Label,
+        _ => string.IsNullOrWhiteSpace(candidate.Label) ? "本机" : candidate.Label,
+    };
 
     // ===== AI 助手 =====
 
@@ -583,14 +626,15 @@ public partial class SettingsWindow : Window
 
     private async void CopyMcpConfig_Click(object? sender, RoutedEventArgs e)
     {
-        var addresses = SelectedMcpAddresses().Select(candidate => candidate.Address).ToList();
-        var text = McpClientConfig.Build(addresses, DraftMcpPort(), DraftMcpToken());
+        // 兼容入口：默认复制第一个选中地址的独立 JSON（主按钮已改为按地址逐个复制）
+        var first = SelectedMcpAddresses()[0];
+        var text = McpClientConfig.BuildForAddress(first.Address, DraftMcpPort(), DraftMcpToken());
         await CopyToClipboardAsync(text, "MCP 配置 JSON");
     }
 
     /// <summary>
-    /// 复制内容：Avalonia 12 的剪贴板 API（IDataTransferItem 模型）较底层且各版本有差异，
-    /// 这里统一用「弹出可全选文本框，用户按 Ctrl+C 复制」的稳妥方式，保证任何平台都能拿到内容。
+    /// 复制：优先直接写系统剪贴板（一键到位，不需要用户再按 Ctrl+C）；
+    /// 剪贴板不可用时（极少数平台 / 权限问题）才退回「弹窗全选手动复制」的稳妥方式。
     /// </summary>
     private async Task CopyToClipboardAsync(string text, string label)
     {
@@ -599,6 +643,28 @@ public partial class SettingsWindow : Window
             return;
         }
 
+        try
+        {
+            if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+            {
+                await clipboard.SetTextAsync(text);
+                if (McpCopyStatus is { } status)
+                {
+                    status.Text = $"{label} 已复制到剪贴板";
+                }
+                return;
+            }
+        }
+        catch
+        {
+            // 落入下面的弹窗兜底
+        }
+
+        await ShowCopyDialogAsync(text, label);
+    }
+
+    private async Task ShowCopyDialogAsync(string text, string label)
+    {
         var box = new TextBox
         {
             Text = text,
@@ -694,6 +760,13 @@ public partial class SettingsWindow : Window
             WebDavPasswordBox.Text ?? string.Empty,
             (WebDavDirBox.Text ?? string.Empty).Trim());
 
+    /// <summary>拉取目录：留空时回退到备份目录（与旧配置兼容）。</summary>
+    private string CurrentWebDavPullDir()
+    {
+        var pull = (WebDavPullDirBox.Text ?? string.Empty).Trim();
+        return pull.Length > 0 ? pull : (WebDavDirBox.Text ?? string.Empty).Trim();
+    }
+
     private async void TestWebDav_Click(object? sender, RoutedEventArgs e)
     {
         TestWebDavButton.IsEnabled = false;
@@ -736,7 +809,7 @@ public partial class SettingsWindow : Window
         WebDavImportStatus.Text = "正在读取远端备份列表…";
         try
         {
-            var entries = await _backupService.ListWebDavBackupsAsync(url, user, password, dir);
+            var entries = await _backupService.ListWebDavBackupsAsync(url, user, password, CurrentWebDavPullDir());
             _webDavBackups = entries;
             WebDavBackupCombo.ItemsSource = entries.Select(entry => entry.DisplayText).ToList();
             if (entries.Count > 0)
@@ -795,7 +868,7 @@ public partial class SettingsWindow : Window
         WebDavImportStatus.Text = replaceExisting ? "正在拉取并覆盖导入…" : "正在拉取并合并导入…";
         try
         {
-            var count = await _backupService.ImportWebDavBackupAsync(entry, replaceExisting, url, user, password, dir);
+            var count = await _backupService.ImportWebDavBackupAsync(entry, replaceExisting, url, user, password, CurrentWebDavPullDir());
             TasksImported?.Invoke();
             WebDavImportStatus.Text = replaceExisting
                 ? $"已覆盖导入 {entry.Name}：共 {count} 条任务。"
@@ -1073,6 +1146,7 @@ public partial class SettingsWindow : Window
         _config.WebDavUsername = (WebDavUserBox.Text ?? string.Empty).Trim();
         _config.WebDavPassword = WebDavPasswordBox.Text ?? string.Empty;
         _config.WebDavDirectory = (WebDavDirBox.Text ?? string.Empty).Trim();
+        _config.WebDavPullDirectory = (WebDavPullDirBox.Text ?? string.Empty).Trim();
         _config.McpEnabled = McpEnabledBox.IsChecked == true;
         _config.McpPort = mcpPort;
         _config.McpToken = (McpTokenBox.Text ?? string.Empty).Trim();
@@ -1409,7 +1483,6 @@ public partial class SettingsWindow : Window
         ("report", nameof(CardReport)),
         ("backup", nameof(CardBackup)),
         ("mcp", nameof(CardMcp)),
-        ("ai", nameof(CardAi)),
         ("desktop", nameof(CardDesktop)),
         ("update", nameof(CardUpdate)),
         ("holiday", nameof(CardHoliday)),

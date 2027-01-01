@@ -41,17 +41,45 @@ public sealed class WebhookSender : IDisposable
     }
 
     /// <summary>
-    /// 发送自定义 webhook。自动识别飞书地址并使用卡片格式，
-    /// 其他地址继续按企业微信 text 格式发送，兼容 Server 酱 / PushPlus 等中转服务。
+    /// 按平台字节上限把长文本按行拆成多条消息发送，避免详细报告被截断。
+    /// 只有一段时与 <see cref="SendWeComTextAsync"/> 完全等价。
     /// </summary>
+    public async Task SendWeComTextChunksAsync(string webhook, string text)
+    {
+        foreach (var chunk in SplitByBytes(text, 1800))
+        {
+            await SendWeComTextAsync(webhook, chunk);
+        }
+    }
+
+    /// <summary>按企微 markdown 字节上限分段发送。</summary>
+    public async Task SendWeComMarkdownChunksAsync(string webhook, string markdown)
+    {
+        foreach (var chunk in SplitByBytes(markdown, 3800))
+        {
+            await SendWeComMarkdownAsync(webhook, chunk);
+        }
+    }
+
+    /// <summary>飞书卡片按字符上限分段发送（lark_md 上限约 18000 字符）。</summary>
+    public async Task SendFeishuCardChunksAsync(string webhook, string title, string markdown)
+    {
+        foreach (var chunk in SplitByChars(markdown, 18000))
+        {
+            await SendFeishuCardAsync(webhook, title, chunk);
+        }
+    }
+
+    /// <summary>发送自定义 webhook。自动识别飞书地址并使用卡片格式，
+    /// 其他地址按企业微信 text 分段发送，兼容 Server 酱 / PushPlus 等中转服务。</summary>
     public Task SendCustomTextAsync(string webhook, string text, string markdown)
     {
         if (IsFeishuWebhook(webhook))
         {
-            return SendFeishuCardAsync(webhook, "任务完成情况", markdown);
+            return SendFeishuCardChunksAsync(webhook, "任务完成情况", markdown);
         }
 
-        return SendWeComTextAsync(webhook, text);
+        return SendWeComTextChunksAsync(webhook, text);
     }
 
     /// <summary>发送飞书交互式卡片消息。</summary>
@@ -88,14 +116,20 @@ public sealed class WebhookSender : IDisposable
 
     private async Task PostJsonAsync(string url, object payload)
     {
+        var json = JsonSerializer.Serialize(payload);
+        using var content = new StringContent(json, Encoding.UTF8, "application/json");
+        await PostAsync(url, content);
+    }
+
+    private async Task<string> PostAsync(string url, HttpContent content)
+    {
         if (string.IsNullOrWhiteSpace(url))
         {
             throw new ArgumentException("webhook 地址为空", nameof(url));
         }
 
-        var json = JsonSerializer.Serialize(payload);
-        using var content = new StringContent(json, Encoding.UTF8, "application/json");
-        using var response = await _httpClient.PostAsync(url, content);
+        using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+        using var response = await _httpClient.SendAsync(request);
         var body = await response.Content.ReadAsStringAsync();
 
         if (!response.IsSuccessStatusCode)
@@ -109,6 +143,8 @@ public sealed class WebhookSender : IDisposable
         {
             throw new InvalidOperationException(errText);
         }
+
+        return body;
     }
 
     /// <summary>解析飞书/企微返回体里的 errcode；成功（0）或解析不出时返回 null。</summary>
@@ -202,6 +238,101 @@ public sealed class WebhookSender : IDisposable
 
         sb.Append("\n…（内容过长已截断）");
         return sb.ToString();
+    }
+
+    /// <summary>按 UTF-8 字节上限把长文本按行拆成若干段；不会切断多字节字符。</summary>
+    public static List<string> SplitByBytes(string value, int maxBytes)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return [string.Empty];
+        }
+
+        var chunks = new List<string>();
+        var sb = new StringBuilder();
+        var used = 0;
+
+        foreach (var line in value.Replace("\r\n", "\n").Split('\n'))
+        {
+            var lineBytes = Encoding.UTF8.GetByteCount(line);
+            if (used + lineBytes + 1 <= maxBytes)
+            {
+                if (sb.Length > 0)
+                {
+                    sb.Append('\n');
+                    used++;
+                }
+                sb.Append(line);
+                used += lineBytes;
+                continue;
+            }
+
+            if (sb.Length > 0)
+            {
+                chunks.Add(sb.ToString());
+                sb.Clear();
+                used = 0;
+            }
+
+            // 单行本身超过上限：按 rune 硬切
+            if (lineBytes > maxBytes)
+            {
+                foreach (var rune in line.EnumerateRunes())
+                {
+                    var size = Encoding.UTF8.GetByteCount(rune.ToString());
+                    if (used + size > maxBytes)
+                    {
+                        chunks.Add(sb.ToString());
+                        sb.Clear();
+                        used = 0;
+                    }
+                    sb.Append(rune);
+                    used += size;
+                }
+            }
+            else
+            {
+                sb.Append(line);
+                used = lineBytes;
+            }
+        }
+
+        if (sb.Length > 0)
+        {
+            chunks.Add(sb.ToString());
+        }
+
+        return chunks.Count == 0 ? [string.Empty] : chunks;
+    }
+
+    /// <summary>按字符上限把长文本按行拆成若干段。</summary>
+    public static List<string> SplitByChars(string value, int maxChars)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length <= maxChars)
+        {
+            return [value];
+        }
+
+        var chunks = new List<string>();
+        var sb = new StringBuilder();
+        foreach (var line in value.Replace("\r\n", "\n").Split('\n'))
+        {
+            if (sb.Length + line.Length + 1 > maxChars && sb.Length > 0)
+            {
+                chunks.Add(sb.ToString());
+                sb.Clear();
+            }
+            if (sb.Length > 0)
+            {
+                sb.Append('\n');
+            }
+            sb.Append(line);
+        }
+        if (sb.Length > 0)
+        {
+            chunks.Add(sb.ToString());
+        }
+        return chunks;
     }
 
     private static string Trim(string value, int max) =>

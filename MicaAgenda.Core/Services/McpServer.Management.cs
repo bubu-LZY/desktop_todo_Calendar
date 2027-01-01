@@ -156,6 +156,65 @@ public sealed partial class McpServer
         return new { report = preview() };
     }
 
+    /// <summary>
+    /// 获取详细文字版（或结构化）任务报告，不发送。
+    /// 供第三方 Agent 读取后自行生成图片 / 图表或其他产物。
+    /// </summary>
+    private object GetTaskReport(JsonElement args)
+    {
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var start = GetArgDate(args, "start");
+        var end = GetArgDate(args, "end") ?? today;
+        var period = GetArgString(args, "period") ?? string.Empty;
+        var format = (GetArgString(args, "format") ?? "text").Trim().ToLowerInvariant();
+        var limit = Math.Clamp(GetArgInt(args, "limit") ?? 50, 1, 200);
+
+        var isCustom = start is not null || period.Equals("custom", StringComparison.OrdinalIgnoreCase);
+        var isMonthly = !isCustom && period.Equals("month", StringComparison.OrdinalIgnoreCase);
+        var periodStart = isCustom
+            ? start ?? ReportService.StartOfWeek(today)
+            : isMonthly ? new DateOnly(today.Year, today.Month, 1) : ReportService.StartOfWeek(today);
+        var effectiveEnd = end > today ? today : end;
+        if (effectiveEnd < periodStart)
+        {
+            throw new ArgumentException("end 不能早于统计区间起始日期。");
+        }
+
+        var report = TaskReportBuilder.Build(_data, _syncRoot, periodStart, effectiveEnd, isMonthly, limit);
+        if (isCustom)
+        {
+            report.CustomLabel = "区间报告";
+        }
+
+        var body = format switch
+        {
+            "text" => TaskReportBuilder.RenderText(report),
+            "markdown" => TaskReportBuilder.RenderMarkdown(report),
+            "feishu" or "lark_md" => TaskReportBuilder.RenderFeishuMarkdown(report),
+            "json" => TaskReportBuilder.RenderText(report),
+            _ => throw new ArgumentException($"不支持的 format：{format}（可选 text / markdown / feishu / json）")
+        };
+
+        return new
+        {
+            ok = true,
+            periodStart = periodStart.ToString("yyyy-MM-dd"),
+            periodEnd = effectiveEnd.ToString("yyyy-MM-dd"),
+            kind = report.KindLabel,
+            format,
+            limit,
+            report = body,
+            daily = report.Daily.Select(d => new
+            {
+                date = d.Date.ToString("yyyy-MM-dd"),
+                due = d.Due,
+                completed = d.Completed,
+                created = d.Created
+            }).ToArray(),
+            data = format == "json" ? TaskReportBuilder.ToStructuredData(report) : null
+        };
+    }
+
     /// <summary>立即执行一次备份（导出今年任务 JSON 保存本地，配置了 WebDAV 时同时上传远端）。</summary>
     private object RunBackup()
     {
