@@ -3435,24 +3435,25 @@ public partial class MainWindow : Window
         var y = origin.Y;
         var w = size.Width;
         var h = size.Height;
+        var sides = SidesOf(_shellDragEdge);
 
-        if ((_shellDragEdge & WindowEdge.East) != 0)
+        if ((sides & ResizeSides.East) != 0)
         {
             w = Math.Max(MinWindowWidth, size.Width + dipDx);
         }
 
-        if ((_shellDragEdge & WindowEdge.South) != 0)
+        if ((sides & ResizeSides.South) != 0)
         {
             h = Math.Max(MinWindowHeight, size.Height + dipDy);
         }
 
-        if ((_shellDragEdge & WindowEdge.West) != 0)
+        if ((sides & ResizeSides.West) != 0)
         {
             w = Math.Max(MinWindowWidth, size.Width - dipDx);
             x = origin.X + (int)Math.Round((size.Width - w) * scale);
         }
 
-        if ((_shellDragEdge & WindowEdge.North) != 0)
+        if ((sides & ResizeSides.North) != 0)
         {
             h = Math.Max(MinWindowHeight, size.Height - dipDy);
             y = origin.Y + (int)Math.Round((size.Height - h) * scale);
@@ -3487,25 +3488,26 @@ public partial class MainWindow : Window
         var top = origin.Top;
         var right = origin.Right;
         var bottom = origin.Bottom;
+        var sides = SidesOf(_shellDragEdge);
 
-        if ((_shellDragEdge & WindowEdge.East) != 0)
+        if ((sides & ResizeSides.East) != 0)
         {
             // 右边跟随光标；光标越过左边界时钳到最小宽度（与原生行为一致）
             right = Math.Max(origin.Left + minW, pointer.X);
         }
 
-        if ((_shellDragEdge & WindowEdge.South) != 0)
+        if ((sides & ResizeSides.South) != 0)
         {
             bottom = Math.Max(origin.Top + minH, pointer.Y);
         }
 
-        if ((_shellDragEdge & WindowEdge.West) != 0)
+        if ((sides & ResizeSides.West) != 0)
         {
             // 左边跟随光标；窗口右边缘固定，宽度不足最小值时钳住
             left = Math.Min(origin.Right - minW, pointer.X);
         }
 
-        if ((_shellDragEdge & WindowEdge.North) != 0)
+        if ((sides & ResizeSides.North) != 0)
         {
             top = Math.Min(origin.Bottom - minH, pointer.Y);
         }
@@ -3628,6 +3630,35 @@ public partial class MainWindow : Window
     }
 
     private static readonly Cursor ArrowCursor = new(StandardCursorType.Arrow);
+
+    /// <summary>
+    /// 缩放时实际要拖动的边。注意：Avalonia 的 <see cref="WindowEdge"/> 是 0..7 的序号枚举
+    /// （NorthWest=0、North=1、NorthEast=2、West=3、East=4、SouthWest=5、South=6、SouthEast=7），
+    /// 不是按位标志，不能直接拿来做 <c>&amp;</c> 判断 —— 否则 SouthEast(7) 会同时命中四条边，
+    /// 点一下右下角就缩成最小尺寸；NorthEast(2) 也会误命中 West。这里先映射成真正的标志位。
+    /// </summary>
+    [Flags]
+    private enum ResizeSides
+    {
+        None = 0,
+        North = 1,
+        South = 2,
+        West = 4,
+        East = 8,
+    }
+
+    private static ResizeSides SidesOf(WindowEdge edge) => edge switch
+    {
+        WindowEdge.NorthWest => ResizeSides.North | ResizeSides.West,
+        WindowEdge.North => ResizeSides.North,
+        WindowEdge.NorthEast => ResizeSides.North | ResizeSides.East,
+        WindowEdge.West => ResizeSides.West,
+        WindowEdge.East => ResizeSides.East,
+        WindowEdge.SouthWest => ResizeSides.South | ResizeSides.West,
+        WindowEdge.South => ResizeSides.South,
+        WindowEdge.SouthEast => ResizeSides.South | ResizeSides.East,
+        _ => ResizeSides.None,
+    };
 
     /// <summary>光标位置命中的窗口边缘（用于缩放）；不在边缘上时返回 null。</summary>
     private WindowEdge? GetEdgeAtPosition(Point position)

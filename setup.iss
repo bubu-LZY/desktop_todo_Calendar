@@ -4,7 +4,7 @@
 #define MyAppName "desktop_todo_Calendar"
 ; 允许 CI 用 /DMyAppVersion=... 覆盖；本地直接编译时用兜底值
 #ifndef MyAppVersion
-  #define MyAppVersion "6.1.3"
+  #define MyAppVersion "6.1.4"
 #endif
 #define MyAppPublisher "MicaAgenda"
 #define MyAppExeName "MicaAgenda.Desktop.exe"
